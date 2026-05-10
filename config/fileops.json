@@ -1,0 +1,8 @@
+{
+  "conflict_policy": "overwrite",
+  "dry_run": false,
+  "buffer_size": 262144,
+  "workers": 2,
+  "retry_limit": 2,
+  "resume": true
+}

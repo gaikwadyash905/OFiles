@@ -45,6 +45,7 @@ func Trash(path string) error {
 	if err := os.Rename(path, dst); err != nil {
 		return err
 	}
+	InvalidateDirCache(filepath.Dir(path))
 
 	infoPath := filepath.Join(trashInfo, trashName+".trashinfo")
 	info := fmt.Sprintf(

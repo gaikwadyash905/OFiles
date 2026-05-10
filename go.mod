@@ -1,4 +1,4 @@
-module github.com/gaikwadyash905/file_explorer
+module github.com/gaikwadyash905/OFiles
 
 go 1.25.5
 

@@ -4,11 +4,12 @@ import (
 	"path/filepath"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/gaikwadyash905/file_explorer/internal/fs"
-	"github.com/gaikwadyash905/file_explorer/internal/models"
+	"github.com/gaikwadyash905/OFiles/internal/fs"
+	"github.com/gaikwadyash905/OFiles/internal/models"
 )
 
 type CarouselUpdateMsg struct {
+	Token       int64
 	ParentFiles []models.FileInfo
 	ChildFiles  []models.FileInfo
 }
@@ -16,7 +17,7 @@ type CarouselUpdateMsg struct {
 var lastCachedParentDir string
 var cachedParentFiles []models.FileInfo
 
-func (a *App) updateCarouselCmd() tea.Cmd {
+func (a *App) updateCarouselCmd(token int64) tea.Cmd {
 	cwd := a.state.Cwd
 	var targetChildDir string
 	if len(a.state.Files) > 0 && a.state.Cursor < len(a.state.Files) {
@@ -46,6 +47,7 @@ func (a *App) updateCarouselCmd() tea.Cmd {
 		}
 
 		return CarouselUpdateMsg{
+			Token:       token,
 			ParentFiles: parentFiles,
 			ChildFiles:  childFiles,
 		}

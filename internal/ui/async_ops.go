@@ -1,23 +1,34 @@
 package ui
 
 import (
+	"context"
 	"os"
 	"os/exec"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/gaikwadyash905/file_explorer/internal/fs"
+	"github.com/gaikwadyash905/OFiles/internal/fs"
 )
 
 type GitStatusMsg struct {
-	Status map[string]string
-	Diff   string // diff for the currently selected file if applicable
+	Token     int64
+	Status    map[string]string
+	Branch    string
+	Conflicts []string
+	Ignored   []string
+	Complete  bool
+	Diff      string // diff for the currently selected file if applicable
+}
+
+type GitStatusRefreshMsg struct {
+	Token int64
 }
 
 type ClearPreviewMsg struct{}
 
-func fetchGitStatusCmd(cwd string, selectedFile string, currentStatus map[string]string) tea.Cmd {
+func fetchGitStatusCmd(cwd string, selectedFile string, currentStatus map[string]string, token int64) tea.Cmd {
 	return func() tea.Msg {
-		status := fs.GetGitStatus(cwd)
+		snapshot := fs.GetGitStatusSnapshot(cwd)
+		status := snapshot.Status
 		if status == nil {
 			status = currentStatus
 		}
@@ -29,18 +40,26 @@ func fetchGitStatusCmd(cwd string, selectedFile string, currentStatus map[string
 			}
 		}
 		return GitStatusMsg{
-			Status: status,
-			Diff:   diff,
+			Token:     token,
+			Status:    status,
+			Branch:    snapshot.Branch,
+			Conflicts: snapshot.Conflicts,
+			Ignored:   snapshot.Ignored,
+			Complete:  snapshot.Complete,
+			Diff:      diff,
 		}
 	}
 }
 
-func clearPreviewCmd(kittenPath string) tea.Cmd {
+func clearPreviewCmd(ctx context.Context, kittenPath string, token int64) tea.Cmd {
 	return func() tea.Msg {
+		if ctx.Err() != nil {
+			return ClearPreviewMsg{}
+		}
 		if kittenPath != "" {
-			clearCmd := exec.Command(kittenPath, "icat", "--clear")
+			clearCmd := exec.CommandContext(ctx, kittenPath, "icat", "--clear")
 			clearCmd.Stdout = os.Stdout
-			clearCmd.Run()
+			_ = clearCmd.Run()
 		}
 		return ClearPreviewMsg{}
 	}

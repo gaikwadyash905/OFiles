@@ -7,10 +7,13 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
-	"github.com/gaikwadyash905/file_explorer/internal/models"
+	"github.com/gaikwadyash905/OFiles/internal/models"
 )
 
-func renderMillerLayout(state models.UIState) string {
+func renderMillerLayout(state models.UIState, hints KeyHints) string {
+	if hints.Enter == "" {
+		hints = DefaultKeyHints()
+	}
 	width := state.Width
 	height := state.Height
 	if width < 30 {
@@ -55,7 +58,7 @@ func renderMillerLayout(state models.UIState) string {
 		currentWidth = 1
 	}
 
-	pathRowOuterHeight := 3
+	pathRowOuterHeight := PathRowHeight
 	pathRowHeight := pathRowOuterHeight - 2
 	if pathRowHeight < 1 {
 		pathRowHeight = 1
@@ -105,11 +108,16 @@ func renderMillerLayout(state models.UIState) string {
 			if f.IsDir {
 				name += "/"
 			}
+			if state.ShowIcons {
+				if icon := IconFor(f.Name, f.IsDir); icon != "" {
+					name = icon + " " + name
+				}
+			}
 			name = truncate(name, parentContentWidth)
 			parentB.WriteString(style.Render(name) + "\n")
 		}
 	}
-	parentBox := normalBorderStyle.Render(parentB.String())
+	parentBox := normalBorderStyle.Render(padLines(parentB.String(), boxHeight))
 
 	var currentB strings.Builder
 	start := state.Offset
@@ -121,8 +129,9 @@ func renderMillerLayout(state models.UIState) string {
 	for i := start; i < end; i++ {
 		f := state.Files[i]
 		style := cellStyle
-		if i == state.Cursor {
-			style = style.Copy().Foreground(highlight).Bold(true).Background(lipgloss.Color("#444444"))
+		isSelected := i == state.Cursor
+		if isSelected {
+			style = style.Copy().Foreground(highlight).Bold(true).Background(selectionBg)
 		}
 
 		nameStr := f.Name
@@ -132,27 +141,62 @@ func renderMillerLayout(state models.UIState) string {
 				style = style.Copy().Foreground(special)
 			}
 		}
+		if state.GitIgnored != nil && state.GitIgnored[f.Name] {
+			style = style.Copy().Foreground(lipgloss.Color(colorGitIgnored)).Faint(true)
+		}
+		if f.IsSymlink {
+			style = style.Copy().Foreground(lipgloss.Color(colorGitSymlink))
+		}
 
 		gitStat := state.GitStatus[f.Name]
 		tagStr := " "
 		if gitStat != "" {
 			if strings.Contains(gitStat, "M") {
-				tagStr = lipgloss.NewStyle().Foreground(lipgloss.Color("#f1fa8c")).Render("M")
+				tagStr = "M"
 			} else if strings.Contains(gitStat, "?") {
-				tagStr = lipgloss.NewStyle().Foreground(lipgloss.Color("#50fa7b")).Render("U")
+				tagStr = "U"
 			} else if strings.Contains(gitStat, "A") {
-				tagStr = lipgloss.NewStyle().Foreground(lipgloss.Color("#50fa7b")).Render("A")
+				tagStr = "A"
 			} else if strings.Contains(gitStat, "D") {
-				tagStr = lipgloss.NewStyle().Foreground(lipgloss.Color("#ff5555")).Render("D")
+				tagStr = "D"
 			}
+		}
+		if state.GitIgnored != nil && state.GitIgnored[f.Name] {
+			tagStr = "I"
+		}
+		if f.IsSymlink {
+			tagStr = "L"
 		}
 
 		if f.IsDir {
 			nameStr += "/"
 		}
+		if state.ShowIcons {
+			if icon := IconFor(f.Name, f.IsDir); icon != "" {
+				if strings.HasPrefix(nameStr, "*") {
+					nameStr = "*" + icon + " " + strings.TrimPrefix(nameStr, "*")
+				} else {
+					nameStr = icon + " " + nameStr
+				}
+			}
+		}
 
-		indexStr := lipgloss.NewStyle().Foreground(subtle).Render(fmt.Sprintf("%3d", i+1))
-		divider := lipgloss.NewStyle().Foreground(subtle).Render("│")
+		indexStr := fmt.Sprintf("%3d", i+1)
+		divider := "│"
+		if !isSelected {
+			indexStr = lipgloss.NewStyle().Foreground(subtle).Render(indexStr)
+			divider = lipgloss.NewStyle().Foreground(subtle).Render(divider)
+			if tagStr != " " {
+				switch tagStr {
+				case "M":
+					tagStr = lipgloss.NewStyle().Foreground(lipgloss.Color("#f1fa8c")).Render(tagStr)
+				case "U", "A":
+					tagStr = lipgloss.NewStyle().Foreground(lipgloss.Color("#50fa7b")).Render(tagStr)
+				case "D":
+					tagStr = lipgloss.NewStyle().Foreground(lipgloss.Color("#ff5555")).Render(tagStr)
+				}
+			}
+		}
 		prefix := indexStr + " " + tagStr + " " + divider + " "
 
 		availableForName := currentContentWidth - lipgloss.Width(prefix)
@@ -171,7 +215,7 @@ func renderMillerLayout(state models.UIState) string {
 		displayStr += strings.Repeat(" ", padLen)
 		currentB.WriteString(style.Render(displayStr) + "\n")
 	}
-	currentBox := activeBorderStyle.Render(currentB.String())
+	currentBox := activeBorderStyle.Render(padLines(currentB.String(), boxHeight))
 
 	var previewB strings.Builder
 	if state.PreviewImageError != "" {
@@ -191,6 +235,11 @@ func renderMillerLayout(state models.UIState) string {
 				if ch.IsDir {
 					name += "/"
 				}
+				if state.ShowIcons {
+					if icon := IconFor(ch.Name, ch.IsDir); icon != "" {
+						name = icon + " " + name
+					}
+				}
 				name = truncate(name, previewContentWidth)
 				previewB.WriteString(cellStyle.Render(name) + "\n")
 			}
@@ -200,7 +249,7 @@ func renderMillerLayout(state models.UIState) string {
 			if state.ShowPreview && !f.IsDir {
 				ext := strings.ToLower(filepath.Ext(f.Name))
 				switch ext {
-				case ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp":
+				case ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".svg":
 					imageHeight = previewContentHeight
 					if previewContentHeight > 5 {
 						imageHeight = previewContentHeight - 4
@@ -219,7 +268,7 @@ func renderMillerLayout(state models.UIState) string {
 			}
 		}
 	}
-	previewBox := previewBorderStyle.Render(previewB.String())
+	previewBox := previewBorderStyle.Render(padLines(previewB.String(), boxHeight))
 
 	columns := lipgloss.JoinHorizontal(lipgloss.Top, parentBox, currentBox, previewBox)
 	pathStyle := lipgloss.NewStyle().Bold(true).Foreground(highlight)
@@ -231,40 +280,87 @@ func renderMillerLayout(state models.UIState) string {
 	}
 	pathRow := pathBorder.Width(pathRowWidth).Render(pathStyle.Render(truncate(" Path: "+currentPath, pathRowWidth)))
 
-	status := fmt.Sprintf(" Status: %d items | Staged: %d ", len(state.Files), len(state.Staged))
+	branch := state.GitBranch
+	if branch == "" {
+		branch = "-"
+	}
+	status := fmt.Sprintf(" %s | %s ", statusContextLabel(state), statusHintForState(state, hints))
+	if state.IsGitRepo {
+		status = fmt.Sprintf(" %s | branch:%s | staged:%d | %s ", statusContextLabel(state), branch, len(state.Staged), statusHintForState(state, hints))
+	}
 
+	// Show job progress in status bar
 	activeJobs := 0
+	var activeJobStr string
 	for _, j := range state.Jobs {
 		if j.Status == models.JobStatusRunning {
 			activeJobs++
+			// Show progress for the first active job
+			if activeJobStr == "" {
+				progress := ""
+				if j.TotalBytes > 0 {
+					pct := (j.BytesProcessed * 100) / j.TotalBytes
+					progress = fmt.Sprintf(" %d%%", pct)
+				}
+				throughput := formatThroughput(j.SpeedBytesPerSec)
+				eta := formatETA(j.ETASeconds)
+				file := truncate(filepath.Base(j.CurrentFile), 28)
+				if file == "" {
+					file = "waiting"
+				}
+				activeJobStr = fmt.Sprintf("[%s %d/%d%s %s ETA %s %s] ", j.Action, j.Completed, j.Total, progress, throughput, eta, file)
+			}
 		}
 	}
-	if activeJobs > 0 {
-		status += fmt.Sprintf("[%d active] (Ctrl+j)", activeJobs)
+	if activeJobs > 0 && !state.MinimalChrome {
+		status += activeJobStr + fmt.Sprintf("(Ctrl+j)")
 	}
 
 	modeStr := "Mode: NORMAL"
-	if state.Mode == models.ModeCommand {
+	if state.ConfirmAction != "" {
+		modeStr = confirmationHelp(state.ConfirmTier, state.ConfirmRequired)
+		if state.ConfirmInput != "" {
+			modeStr += " [" + state.ConfirmInput + "]"
+		}
+	} else if state.Mode == models.ModeCommand {
 		modeStr = "CMD: " + state.Command
+	} else if state.Mode == models.ModeNewItem {
+		modeStr = "NEW: " + state.NewItemInput
 	} else if state.Mode == models.ModeSearch {
 		modeStr = "SEARCH: " + state.Search
+	} else if state.Mode == models.ModeGitConflict {
+		modeStr = fmt.Sprintf("GIT: conflicts %d/%d", state.GitConflictCursor+1, max(1, len(state.GitConflicts)))
 	} else if state.Mode == models.ModeFavourites {
 		modeStr = "FAV: favourites"
 	} else if state.Mode == models.ModeMounts {
 		modeStr = "MOUNTS: drives"
-	} else if state.Message != "" {
-		modeStr = "MSG: " + state.Message
+	} else if msg := visibleStatusMessage(state); msg != "" {
+		modeStr = msg
 	}
 
 	footer := lipgloss.JoinHorizontal(lipgloss.Top,
 		lipgloss.NewStyle().Width(width/2).Render(status),
 		lipgloss.NewStyle().Width(width/2).Align(lipgloss.Right).Render(modeStr),
 	)
-
-	base := lipgloss.JoinVertical(lipgloss.Left, pathRow, columns, footer)
+	var base string
+	if state.MinimalChrome {
+		base = columns
+	} else {
+		base = lipgloss.JoinVertical(lipgloss.Left, pathRow, columns, footer)
+	}
 
 	if state.ShowJobQueue {
 		popup := renderJobQueuePopup(state)
+		return lipgloss.Place(state.Width, state.Height, lipgloss.Center, lipgloss.Center, popup, lipgloss.WithWhitespaceChars(" "), lipgloss.WithWhitespaceForeground(subtle))
+	}
+
+	if state.Mode == models.ModeGitConflict {
+		popup := renderGitConflictPopup(state)
+		return lipgloss.Place(state.Width, state.Height, lipgloss.Center, lipgloss.Center, popup, lipgloss.WithWhitespaceChars(" "), lipgloss.WithWhitespaceForeground(subtle))
+	}
+
+	if state.Mode == models.ModePastePrompt {
+		popup := renderPastePrompt(state)
 		return lipgloss.Place(state.Width, state.Height, lipgloss.Center, lipgloss.Center, popup, lipgloss.WithWhitespaceChars(" "), lipgloss.WithWhitespaceForeground(subtle))
 	}
 
@@ -284,4 +380,21 @@ func renderMillerLayout(state models.UIState) string {
 	}
 
 	return base
+}
+
+func padLines(content string, target int) string {
+	if target <= 0 {
+		return content
+	}
+	lineCount := 0
+	if content != "" {
+		lineCount = strings.Count(content, "\n")
+		if !strings.HasSuffix(content, "\n") {
+			lineCount++
+		}
+	}
+	if lineCount >= target {
+		return content
+	}
+	return content + strings.Repeat("\n", target-lineCount)
 }

@@ -1,6 +1,14 @@
 {
+  "version": 4,
   "show_preview_text": false,
   "favourites": [
-    "/home/gaikwadyash905/file_explorer/config"
-  ]
+    "$HOME/Desktop",
+    "$HOME/Downloads",
+    "$HOME/Documents",
+    "$HOME/Pictures",
+    "$HOME/Music",
+    "$HOME/Videos",
+    "$HOME/.local/share/Trash/files"
+  ],
+  "global_marks": {}
 }
