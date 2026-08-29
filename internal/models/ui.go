@@ -18,10 +18,13 @@ const (
 	ModeFZF
 	ModeFavourites
 	ModeMounts
-	ModePastePrompt
 	ModeGitConflict
 	ModeCommandPalette
 	ModeMacroRecord
+	ModeMacroPlay
+	ModeShellOutput
+	ModeRename
+	ModeVisual
 )
 
 type JobStatus int
@@ -88,8 +91,14 @@ type UIState struct {
 	IsGitRepo         bool
 	Favourites        []string
 	FavCursor         int
+	FavouritesQuery   string
+	FavouritesFiltered []string
+	FavouritesSearch  bool
 	Mounts            []string
 	MountCursor       int
+	MountsQuery       string
+	MountsFiltered    []string
+	MountsSearch      bool
 	GitBranch         string
 	GitConflicts      []string
 	GitConflictCursor int
@@ -108,6 +117,8 @@ type UIState struct {
 	ShowIcons         bool   // Toggle file icons in lists
 	PreviewImageError string // Error message for image preview
 	PreviewDiffText   string
+	ShellOutput       string
+	ShellCommand      string
 
 	// Command Palette
 	PaletteQuery        string         // Search query in palette
@@ -120,4 +131,23 @@ type UIState struct {
 	MacroRecordingName    string
 	MacroRecordedCommands []string
 	MacroRecordingInput   string // Input for macro name/description
+
+	// Macro Play
+	MacroPlayResults []string
+	MacroPlayCursor  int
+	MacroPlayQuery   string
+
+	// Vim UX fields
+	RenameInput  string
+	VisualAnchor int
+	ShowHidden   bool
+	PendingKey   string
+	SortMode     string // "name", "size", "time", "ext"
+	SortReverse  bool
+
+	// File chooser modes
+	ChooseFile  bool
+	ChooseDir   bool
+	ChooseMulti bool
+	ChosenPaths []string
 }

@@ -55,6 +55,9 @@ func (a *App) saveRuntimeConfig() {
 }
 
 func (a *App) repeatLastCommand() tea.Cmd {
+	if a.lastFileAction != nil {
+		return a.lastFileAction()
+	}
 	if a.lastCommand == "" {
 		a.state.Message = "Nothing to repeat"
 		return nil
@@ -70,11 +73,6 @@ func (a *App) handleGlobalInput(msg tea.KeyMsg) (bool, tea.Cmd) {
 
 	if a.leaderActive {
 		return a.handleLeaderInput(msg)
-	}
-
-	if key := msg.String(); len(key) == 1 && key[0] >= '0' && key[0] <= '9' {
-		a.countBuffer += key
-		return true, nil
 	}
 
 	if key := msg.String(); key == "" {
@@ -126,6 +124,11 @@ func (a *App) handleGlobalInput(msg tea.KeyMsg) (bool, tea.Cmd) {
 		return true, a.triggerDebouncedPreview()
 	}
 
+	if key := msg.String(); len(key) == 1 && key[0] >= '0' && key[0] <= '9' {
+		a.countBuffer += key
+		return true, nil
+	}
+
 	if key.Matches(msg, a.keys.MacroRecord) {
 		a.state.Mode = models.ModeMacroRecord
 		a.state.MacroRecordingInput = ""
@@ -146,8 +149,13 @@ func (a *App) handleGlobalInput(msg tea.KeyMsg) (bool, tea.Cmd) {
 			a.state.Message = "No macros defined"
 			return true, nil
 		}
-		// TODO: Show macro selection UI
-		a.state.Message = "Macro play not yet fully implemented"
+		a.state.Mode = models.ModeMacroPlay
+		a.state.MacroPlayQuery = ""
+		a.state.MacroPlayResults = make([]string, 0, len(macros))
+		for _, m := range macros {
+			a.state.MacroPlayResults = append(a.state.MacroPlayResults, m.Name)
+		}
+		a.state.MacroPlayCursor = 0
 		return true, nil
 	}
 
@@ -158,7 +166,7 @@ func (a *App) handleGlobalInput(msg tea.KeyMsg) (bool, tea.Cmd) {
 	}
 
 	if key.Matches(msg, a.keys.Back) {
-		_, cmd := a.goBack()
+		_, cmd := a.goBackHistory()
 		return true, cmd
 	}
 
@@ -274,6 +282,37 @@ func (a *App) goForward() (tea.Model, tea.Cmd) {
 		return a, nil
 	}
 	a.history = append(a.history, HistoryItem{Cwd: a.state.Cwd, Cursor: a.state.Cursor})
+	a.state.Cwd = item.Cwd
+	a.state.AllFiles = files
+	a.state.Search = ""
+	a.applySearch()
+	a.state.Cursor = item.Cursor
+	if a.state.Cursor >= len(a.state.Files) {
+		a.state.Cursor = len(a.state.Files) - 1
+	}
+	if a.state.Cursor < 0 {
+		a.state.Cursor = 0
+	}
+	a.state.Offset = 0
+	a.state.IsGitRepo = isGitRepo(item.Cwd)
+	a.state.GitStatus = fs.GetGitStatus(item.Cwd)
+	a.state.GitIgnored = nil
+	return a, a.startPreviewUpdate()
+}
+
+func (a *App) goBackHistory() (tea.Model, tea.Cmd) {
+	if len(a.history) == 0 {
+		a.state.Message = "No back history"
+		return a, nil
+	}
+	item := a.history[len(a.history)-1]
+	a.history = a.history[:len(a.history)-1]
+	a.forwardHistory = append(a.forwardHistory, HistoryItem{Cwd: a.state.Cwd, Cursor: a.state.Cursor})
+	files, err := fs.ListDir(item.Cwd)
+	if err != nil {
+		a.state.Message = err.Error()
+		return a, nil
+	}
 	a.state.Cwd = item.Cwd
 	a.state.AllFiles = files
 	a.state.Search = ""

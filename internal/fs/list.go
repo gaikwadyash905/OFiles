@@ -52,11 +52,19 @@ func ListDir(path string) ([]models.FileInfo, error) {
 
 	for _, e := range entries {
 		entryType := e.Type()
+		var size int64
+		var modTime time.Time
+		if info, err := e.Info(); err == nil {
+			size = info.Size()
+			modTime = info.ModTime()
+		}
 		files = append(files, models.FileInfo{
 			Name:      e.Name(),
 			IsDir:     e.IsDir(),
 			IsSymlink: entryType&os.ModeSymlink != 0,
-			Mode:      entryType,
+			Mode:      entryType.String(),
+			Size:      size,
+			ModTime:   modTime,
 		})
 	}
 

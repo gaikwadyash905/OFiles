@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=OFiles
+Comment=A modern terminal file manager
+Exec=ofiles %F
+Terminal=true
+Categories=System;FileTools;FileManager;Utility;Core;
+MimeType=inode/directory;
+Icon=system-file-manager
+Keywords=file;manager;explorer;

@@ -23,19 +23,14 @@ func (a *App) runCommand(cmdStr string) (tea.Model, tea.Cmd) {
 		if shellCmdLine == "" {
 			return a, nil
 		}
-		c := exec.Command("sh", "-c", shellCmdLine)
-		c.Dir = a.state.Cwd
-		return a, tea.ExecProcess(c, func(err error) tea.Msg {
-			if err != nil {
-				return fmt.Errorf("Command failed: %v", err)
-			}
-			files, err := fs.ListDir(a.state.Cwd)
-			if err != nil {
-				return err
-			}
-			return files
-		})
+		return a, func() tea.Msg {
+			c := exec.Command("sh", "-c", shellCmdLine)
+			c.Dir = a.state.Cwd
+			output, err := c.CombinedOutput()
+			return ShellOutputMsg{Command: shellCmdLine, Output: string(output), Err: err}
+		}
 	}
+	a.lastFileAction = nil
 	a.lastCommand = trimmed
 
 	parts, err := parseCommandArgs(trimmed)
@@ -46,7 +41,8 @@ func (a *App) runCommand(cmdStr string) (tea.Model, tea.Cmd) {
 		return a, nil
 	}
 
-	cmd := parts[0]
+	cmd := strings.TrimPrefix(parts[0], ":")
+	parts[0] = cmd
 	parts = normalizeCommandArgs(cmd, parts)
 
 	if a.state.IsMacroRecording && !(cmd == "macro" && len(parts) > 1 && parts[1] == "stop") {
@@ -183,21 +179,25 @@ func (a *App) runCommand(cmdStr string) (tea.Model, tea.Cmd) {
 		if err != nil {
 			return a, func() tea.Msg { return err }
 		}
-		if a.extensions != nil {
-			return a, a.extensions.requestBeforeCopy("copy", []jobItem{{src: src, dst: dst}}, opts, map[string]any{"event": "before-copy", "cwd": a.state.Cwd, "src": src, "dst": dst})
+		items := []jobItem{{src: src, dst: dst}}
+		start := func() tea.Cmd {
+			if a.extensions != nil {
+				return a.extensions.requestBeforeCopy("copy", items, opts, map[string]any{"event": "before-copy", "cwd": a.state.Cwd, "src": src, "dst": dst})
+			}
+			job, cmd := startJobWithTargets("copy", items, opts)
+			if job == nil || cmd == nil {
+				a.state.Message = "Nothing to copy"
+				return nil
+			}
+			a.state.Jobs = append(a.state.Jobs, job)
+			if opts.DryRun {
+				a.state.Message = "Started dry-run copy"
+			} else {
+				a.state.Message = "Started background copy"
+			}
+			return cmd
 		}
-		job, cmd := startJobWithTargets("copy", []jobItem{{src: src, dst: dst}}, opts)
-		if job == nil || cmd == nil {
-			a.state.Message = "Nothing to copy"
-			return a, nil
-		}
-		a.state.Jobs = append(a.state.Jobs, job)
-		if opts.DryRun {
-			a.state.Message = "Started dry-run copy"
-		} else {
-			a.state.Message = "Started background copy"
-		}
-		return a, cmd
+		return a, a.confirmOverwrite("copy", items, opts, start)
 
 	case "mv":
 		opts, operands, err := parseFileOpArgs(parts[1:], fileOpOptionsFromConfig(a.fileOps))
@@ -219,21 +219,25 @@ func (a *App) runCommand(cmdStr string) (tea.Model, tea.Cmd) {
 		if err != nil {
 			return a, func() tea.Msg { return err }
 		}
-		if a.extensions != nil {
-			return a, a.extensions.requestBeforeCopy("move", []jobItem{{src: src, dst: dst}}, opts, map[string]any{"event": "before-copy", "cwd": a.state.Cwd, "src": src, "dst": dst})
+		items := []jobItem{{src: src, dst: dst}}
+		start := func() tea.Cmd {
+			if a.extensions != nil {
+				return a.extensions.requestBeforeCopy("move", items, opts, map[string]any{"event": "before-copy", "cwd": a.state.Cwd, "src": src, "dst": dst})
+			}
+			job, cmd := startJobWithTargets("move", items, opts)
+			if job == nil || cmd == nil {
+				a.state.Message = "Nothing to move"
+				return nil
+			}
+			a.state.Jobs = append(a.state.Jobs, job)
+			if opts.DryRun {
+				a.state.Message = "Started dry-run move"
+			} else {
+				a.state.Message = "Started background move"
+			}
+			return cmd
 		}
-		job, cmd := startJobWithTargets("move", []jobItem{{src: src, dst: dst}}, opts)
-		if job == nil || cmd == nil {
-			a.state.Message = "Nothing to move"
-			return a, nil
-		}
-		a.state.Jobs = append(a.state.Jobs, job)
-		if opts.DryRun {
-			a.state.Message = "Started dry-run move"
-		} else {
-			a.state.Message = "Started background move"
-		}
-		return a, cmd
+		return a, a.confirmOverwrite("move", items, opts, start)
 
 	case "del":
 		if len(parts) < 2 {
@@ -340,8 +344,55 @@ func (a *App) runCommand(cmdStr string) (tea.Model, tea.Cmd) {
 		return a, nil
 	case "drives", "mounts":
 		return a, a.openMounts()
-	case "q", "quit":
+	case "w", "write":
+		a.saveRuntimeConfig()
+		a.state.Message = "Saved runtime config"
+		return a, nil
+	case "wq", "x":
+		a.saveRuntimeConfig()
 		return a, tea.Quit
+	case "q", "quit", "q!":
+		return a, tea.Quit
+	case "h", "help":
+		a.showKeyHelp = !a.showKeyHelp
+		return a, nil
+	case "vs", "sp":
+		a.state.ShowPreview = !a.state.ShowPreview
+		return a, a.startPreviewUpdate()
+	case "e", "edit":
+		if len(parts) > 1 {
+			target, err := util.ResolvePath(parts[1], a.state.Cwd)
+			if err != nil {
+				return a, func() tea.Msg { return err }
+			}
+			c := exec.Command("xdg-open", target)
+			return a, tea.ExecProcess(c, func(err error) tea.Msg { return err })
+		}
+		return a, a.openSelectedExternally()
+	case "set":
+		if len(parts) > 1 {
+			opt := parts[1]
+			switch opt {
+			case "hidden":
+				a.state.ShowHidden = true
+				a.applySearch()
+			case "nohidden":
+				a.state.ShowHidden = false
+				a.applySearch()
+			case "icons":
+				a.state.ShowIcons = true
+			case "noicons":
+				a.state.ShowIcons = false
+			default:
+				if strings.HasPrefix(opt, "sort=") {
+					a.state.SortMode = strings.TrimPrefix(opt, "sort=")
+					a.applySearch()
+				} else {
+					a.state.Message = "Unknown option: " + opt
+				}
+			}
+		}
+		return a, nil
 
 	case "macro":
 		if len(parts) < 2 {
@@ -999,7 +1050,7 @@ func (a *App) autocompleteCommand() {
 
 	if !isShell {
 		switch cmd {
-		case "cd", "cp", "mv", "del", "pdel", "drives", "mounts", "N", "n":
+		case "cd", "cp", "mv", "del", "pdel", "rename", "drives", "mounts", "N", "n":
 			// OK
 		default:
 			return

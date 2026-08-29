@@ -77,18 +77,23 @@ func statusHintForState(state models.UIState, hints KeyHints) string {
 		return hints.Enter + " run • " + hints.Tab + " complete • " + hints.Esc + " cancel"
 	case models.ModeSearch:
 		return hints.Enter + " keep • " + hints.Esc + " clear"
-	case models.ModePastePrompt:
-		return "c copy • m move • " + hints.Esc + " cancel"
+
 	case models.ModeGitConflict:
 		return hints.Enter + " jump • " + hints.Esc + " close"
 	case models.ModeFZF:
 		return hints.Enter + " jump • " + hints.Esc + " close"
 	case models.ModeFavourites:
-		return hints.Enter + " open • m remove • " + hints.Esc + " close"
+		return hints.Enter + " open • m remove • / search • " + hints.Esc + " close"
 	case models.ModeMounts:
-		return hints.Enter + " open • " + hints.Esc + " close"
+		return hints.Enter + " open • / search • " + hints.Esc + " close"
 	case models.ModeMacroRecord:
 		return hints.Enter + " save • " + hints.Esc + " cancel"
+	case models.ModeShellOutput:
+		return hints.Enter + " close • " + hints.CommandMode + " command • " + hints.Esc + " close"
+	case models.ModeRename:
+		return hints.Enter + " rename • " + hints.Esc + " cancel"
+	case models.ModeVisual:
+		return hints.Stage + " stage range • y copy range • d trash range • " + hints.Esc + " cancel"
 	default:
 		parts := []string{}
 		if state.IsGitRepo {
@@ -98,6 +103,8 @@ func statusHintForState(state models.UIState, hints KeyHints) string {
 		parts = append(parts, hints.OpenExternal+" open")
 		parts = append(parts, hints.Paste+" paste")
 		parts = append(parts, hints.CommandMode+" commands")
+		parts = append(parts, "ctrl+p palette")
+		parts = append(parts, ":fzf fzf")
 		return strings.Join(parts, " • ")
 	}
 }
@@ -108,8 +115,6 @@ func statusContextLabel(state models.UIState) string {
 		return "COMMAND"
 	case models.ModeSearch:
 		return "SEARCH"
-	case models.ModePastePrompt:
-		return "PASTE"
 	case models.ModeGitConflict:
 		return "GIT"
 	case models.ModeFZF:
@@ -120,24 +125,17 @@ func statusContextLabel(state models.UIState) string {
 		return "MOUNTS"
 	case models.ModeMacroRecord:
 		return "MACRO"
+	case models.ModeShellOutput:
+		return "SHELL"
+	case models.ModeRename:
+		return "RENAME"
+	case models.ModeVisual:
+		return "VISUAL"
 	default:
 		return "NORMAL"
 	}
 }
 
 func confirmationHelp(tier models.ConfirmTier, required string) string {
-	switch tier {
-	case models.ConfirmTierHigh:
-		if required != "" {
-			return "type " + required + " to confirm • esc cancel"
-		}
-		return "type yes to confirm • esc cancel"
-	case models.ConfirmTierMedium:
-		if required != "" {
-			return "type " + required + " to confirm • esc cancel"
-		}
-		return "type yes to confirm • esc cancel"
-	default:
-		return "y confirm • esc cancel"
-	}
+	return "y/enter: confirm • n/esc: cancel"
 }

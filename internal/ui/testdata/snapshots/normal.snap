@@ -28,4 +28,4 @@
 │                      ││                                                          ││                                  │
 │                      ││                                                          ││                                  │
 ╰──────────────────────╯╰──────────────────────────────────────────────────────────╯╰──────────────────────────────────╯
- NORMAL | o open • p paste • : commands                                                                     Mode: NORMAL
+ NORMAL | o open • p paste • : commands • ctrl+p palette • …                                                Mode: NORMAL

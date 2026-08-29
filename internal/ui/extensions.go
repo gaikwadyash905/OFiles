@@ -130,6 +130,9 @@ func providerMatches(provider *config.PreviewProviderConfig, lowerName, ext stri
 		}
 	}
 	for _, candidate := range provider.Extensions {
+		if candidate == "*" {
+			return true
+		}
 		if strings.TrimPrefix(strings.ToLower(candidate), ".") == ext {
 			return true
 		}
@@ -269,6 +272,18 @@ func runExternalPayload(ctx context.Context, command string, payload map[string]
 		return "", "", err
 	}
 	cmd.Stdin = bytes.NewReader(input)
+	cmd.Env = append(os.Environ(),
+		fmt.Sprintf("OFILES_PAYLOAD=%s", string(input)),
+	)
+	if cwd, ok := payload["cwd"].(string); ok {
+		cmd.Env = append(cmd.Env, fmt.Sprintf("OFILES_CWD=%s", cwd))
+	}
+	if name, ok := payload["name"].(string); ok {
+		cmd.Env = append(cmd.Env, fmt.Sprintf("OFILES_NAME=%s", name))
+	}
+	if path, ok := payload["path"].(string); ok {
+		cmd.Env = append(cmd.Env, fmt.Sprintf("OFILES_PATH=%s", path))
+	}
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 	cmd.Stdout = &stdout

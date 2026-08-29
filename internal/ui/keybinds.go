@@ -27,6 +27,7 @@ type KeyMap struct {
 	ToggleFavs   key.Binding
 	MarkFav      key.Binding
 	Mounts       key.Binding
+	ClearStaged  key.Binding
 	OpenExternal key.Binding
 	GitConflicts key.Binding
 	Help         key.Binding
@@ -62,6 +63,7 @@ type KeyHints struct {
 	ToggleFavs   string
 	MarkFav      string
 	Mounts       string
+	ClearStaged  string
 	OpenExternal string
 	GitConflicts string
 	Help         string
@@ -105,7 +107,8 @@ func LoadKeyMap(cfg config.KeymapConfig) KeyMap {
 		JobQueue:     bindingOrDefault(cfg.JobQueue, []string{"ctrl+j"}, "ctrl+j", "job queue"),
 		ToggleFavs:   bindingOrDefault(cfg.ToggleFavs, []string{"F"}, "F", "favourites"),
 		MarkFav:      bindingOrDefault(cfg.MarkFav, []string{"m"}, "m", "mark fav"),
-		Mounts:       bindingOrDefault(cfg.Mounts, []string{"D"}, "D", "drives"),
+		Mounts:       bindingOrDefault(cfg.Mounts, []string{}, "", "drives"),
+		ClearStaged:  bindingOrDefault(cfg.ClearStaged, []string{"D"}, "D", "clear staged"),
 		OpenExternal: bindingOrDefault(cfg.OpenExternal, []string{"o"}, "o", "open external"),
 		GitConflicts: bindingOrDefault(cfg.GitConflicts, []string{"C"}, "C", "conflicts"),
 		Help:         bindingOrDefault(cfg.Help, []string{"?"}, "?", "key help"),
@@ -142,7 +145,8 @@ func LoadKeyHints(cfg config.KeymapConfig) KeyHints {
 		JobQueue:     hintOrDefault(cfg.JobQueue, []string{"ctrl+j"}, "ctrl+j"),
 		ToggleFavs:   hintOrDefault(cfg.ToggleFavs, []string{"F"}, "F"),
 		MarkFav:      hintOrDefault(cfg.MarkFav, []string{"m"}, "m"),
-		Mounts:       hintOrDefault(cfg.Mounts, []string{"D"}, "D"),
+		Mounts:       hintOrDefault(cfg.Mounts, []string{}, ""),
+		ClearStaged:  hintOrDefault(cfg.ClearStaged, []string{"D"}, "D"),
 		OpenExternal: hintOrDefault(cfg.OpenExternal, []string{"o"}, "o"),
 		GitConflicts: hintOrDefault(cfg.GitConflicts, []string{"C"}, "C"),
 		Help:         hintOrDefault(cfg.Help, []string{"?"}, "?"),

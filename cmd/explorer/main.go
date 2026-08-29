@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/gaikwadyash905/OFiles/internal/ui"
@@ -34,6 +35,9 @@ type cliOptions struct {
 	exec          []string
 	list          bool
 	gitStatus     bool
+	chooseFile    bool
+	chooseDir     bool
+	chooseMulti   bool
 }
 
 func parseCLI(args []string) (cliOptions, error) {
@@ -51,6 +55,9 @@ func parseCLI(args []string) (cliOptions, error) {
 	fs.StringVar(&opts.telemetryFile, "telemetry-file", "", "write local telemetry events to a file")
 	fs.BoolVar(&opts.list, "list", false, "headless: list the current directory")
 	fs.BoolVar(&opts.gitStatus, "git-status", false, "headless: print git status snapshot")
+	fs.BoolVar(&opts.chooseFile, "choose-file", false, "open in file chooser mode (outputs selected file to stdout)")
+	fs.BoolVar(&opts.chooseDir, "choose-dir", false, "open in directory chooser mode (outputs selected dir to stdout)")
+	fs.BoolVar(&opts.chooseMulti, "choose-multi", false, "open in multi-file chooser mode (outputs selected files to stdout)")
 	var execCommands stringSliceFlag
 	fs.Var(&execCommands, "exec", "headless command to execute; may be repeated")
 	version := fs.Bool("version", false, "print version information")
@@ -68,6 +75,10 @@ func parseCLI(args []string) (cliOptions, error) {
 	if opts.deterministic {
 		opts.noIcons = true
 	}
+	// If a file is passed as positional argument, use its directory as cwd
+	if len(fs.Args()) > 0 && opts.cwd == "" {
+		opts.cwd = fs.Arg(0)
+	}
 	return opts, nil
 }
 
@@ -80,6 +91,12 @@ func main() {
 	if startDir == "" {
 		startDir, _ = os.Getwd()
 	}
+	
+	// If startDir is a file, set it to the file's parent directory
+	if info, err := os.Stat(startDir); err == nil && !info.IsDir() {
+		startDir = filepath.Dir(startDir)
+	}
+
 	runHeadless := opts.headless || opts.jsonl || len(opts.exec) > 0 || opts.list || opts.gitStatus
 	if runHeadless {
 		exitCode := ui.RunHeadless(ui.HeadlessOptions{
@@ -103,12 +120,24 @@ func main() {
 		UseConfig:     !opts.noConfig,
 		ShowIcons:     !opts.noIcons,
 		Deterministic: opts.deterministic,
+		ChooseFile:    opts.chooseFile,
+		ChooseDir:     opts.chooseDir,
+		ChooseMulti:   opts.chooseMulti,
 	})
 	if err != nil {
 		log.Fatal(err)
 	}
-	_, err = program.Run()
+	m, err := program.Run()
 	if err != nil {
 		log.Fatal(err)
+	}
+
+	if app, ok := m.(*ui.App); ok {
+		chosen := app.GetChosenPaths()
+		if len(chosen) > 0 {
+			for _, path := range chosen {
+				fmt.Println(path)
+			}
+		}
 	}
 }

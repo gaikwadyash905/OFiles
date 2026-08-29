@@ -26,6 +26,7 @@ type Config struct {
 	IconPack         IconPackConfig          `json:"icon_pack,omitempty"`
 	HookTimeoutMS    int                     `json:"hook_timeout_ms,omitempty"`
 	UIScale          int                     `json:"ui_scale,omitempty"`
+	FirstRunDone     bool                    `json:"first_run_done"`
 }
 
 type HookConfig struct {
@@ -109,6 +110,7 @@ type KeymapConfig struct {
 	ToggleFavs   []string `json:"toggle_favs"`
 	MarkFav      []string `json:"mark_fav"`
 	Mounts       []string `json:"mounts"`
+	ClearStaged  []string `json:"clear_staged"`
 	OpenExternal []string `json:"open_external"`
 	GitConflicts []string `json:"git_conflicts"`
 	Help         []string `json:"help"`
@@ -287,6 +289,7 @@ func (c *Config) SaveSettings(path string) error {
 		Favourites      []string              `json:"favourites"`
 		GlobalMarks     map[string]MarkConfig `json:"global_marks"`
 		UIScale         int                   `json:"ui_scale,omitempty"`
+		FirstRunDone    bool                  `json:"first_run_done"`
 	}{
 		Version:         CurrentVersion,
 		ShowPreviewText: c.ShowPreviewText,
@@ -296,6 +299,7 @@ func (c *Config) SaveSettings(path string) error {
 		Favourites:      c.Favourites,
 		GlobalMarks:     c.GlobalMarks,
 		UIScale:         c.UIScale,
+		FirstRunDone:    c.FirstRunDone,
 	})
 }
 

@@ -185,24 +185,3 @@ func ApplyUIScale(scale int) {
 	SetIconRasterSize(desired)
 }
 
-// Returns a new border style with the given width and height
-func NewBorderStyle(width, height int, isActive bool) lipgloss.Style {
-	if isActive {
-		return activeBorder.Copy().Width(width).Height(height)
-	}
-	return normalBorder.Copy().Width(width).Height(height)
-}
-
-// Returns appropriate style for git status
-func GitStatusStyle(status string) lipgloss.Style {
-	switch status {
-	case "M":
-		return gitModifiedStyle
-	case "U", "A":
-		return gitUntrackedStyle
-	case "D":
-		return gitDeletedStyle
-	default:
-		return cellStyle
-	}
-}

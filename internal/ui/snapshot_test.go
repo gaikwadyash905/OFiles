@@ -34,7 +34,6 @@ func TestUISnapshotTransitions(t *testing.T) {
 			s.Search = "/alp"
 		})},
 		{name: "paste-prompt", state: with(base, func(s *models.UIState) {
-			s.Mode = models.ModePastePrompt
 			s.Staged = map[string]bool{"/tmp/work/alpha.txt": true}
 		})},
 		{name: "git-conflict", state: with(base, func(s *models.UIState) {

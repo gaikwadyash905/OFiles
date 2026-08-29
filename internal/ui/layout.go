@@ -94,7 +94,9 @@ func renderJobQueuePopup(state models.UIState) string {
 		}
 
 		pct := 0.0
-		if job.Total > 0 {
+		if job.TotalBytes > 0 && job.BytesProcessed > 0 {
+			pct = float64(job.BytesProcessed) / float64(job.TotalBytes)
+		} else if job.Total > 0 {
 			pct = float64(job.Completed) / float64(job.Total)
 		}
 		barWidth := 20
@@ -137,12 +139,72 @@ func renderJobQueuePopup(state models.UIState) string {
 	return boxStyle.Render(b.String())
 }
 
+func renderShellOutputPopup(state models.UIState) string {
+	width := state.Width - 6
+	if width < 40 {
+		width = 40
+	}
+	height := state.Height - 6
+	if height < 12 {
+		height = 12
+	}
+
+	boxStyle := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(highlight).
+		Padding(1, 2).
+		Width(width).
+		Height(height)
+
+	var b strings.Builder
+	title := lipgloss.NewStyle().Bold(true).Foreground(highlight).Render("Command Output")
+	b.WriteString(title + "\n")
+	if state.ShellCommand != "" {
+		b.WriteString(lipgloss.NewStyle().Foreground(subtle).Render("$ "+state.ShellCommand) + "\n\n")
+	} else {
+		b.WriteString("\n")
+	}
+
+	contentHeight := height - 6
+	if contentHeight < 1 {
+		contentHeight = 1
+	}
+	lines := strings.Split(strings.ReplaceAll(state.ShellOutput, "\r\n", "\n"), "\n")
+	if len(lines) > contentHeight {
+		lines = lines[len(lines)-contentHeight:]
+	}
+	for _, line := range lines {
+		b.WriteString(truncate(line, width-4) + "\n")
+	}
+	if state.ShellOutput == "" {
+		b.WriteString(lipgloss.NewStyle().Foreground(subtle).Render("(no output)"))
+		b.WriteString("\n")
+	}
+
+	b.WriteString("\nPress ENTER or type command to continue")
+	return boxStyle.Render(b.String())
+}
+
 func renderFavouritesPopup(state models.UIState) string {
 	width := state.Width / 2
 	if width < 40 {
 		width = 40
 	}
-	height := 10
+	list := state.Favourites
+	if state.FavouritesSearch || state.FavouritesQuery != "" {
+		list = state.FavouritesFiltered
+	}
+	baseLines := 3
+	if state.FavouritesSearch {
+		baseLines = 4
+	}
+	height := baseLines + len(list) + 2
+	if height < 8 {
+		height = 8
+	}
+	if state.Height > 0 && height > state.Height-4 {
+		height = state.Height - 4
+	}
 
 	titleStyle := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
@@ -158,25 +220,36 @@ func renderFavouritesPopup(state models.UIState) string {
 		Height(height)
 
 	var b strings.Builder
-	b.WriteString(" Enter to jump, m to unmark, Esc/F to close\n\n")
+	b.WriteString(" Enter to jump, m to unmark, / search, Esc/F to close\n")
+	if state.FavouritesSearch {
+		b.WriteString(fmt.Sprintf(" /%s\n\n", state.FavouritesQuery))
+	} else {
+		b.WriteString("\n")
+	}
 
-	if len(state.Favourites) == 0 {
+	if len(list) == 0 {
 		b.WriteString("   (No favourites yet)\n")
 		popup := popupStyle.Render(b.String())
 		return lipgloss.JoinVertical(lipgloss.Top, title, popup)
 	}
 
+	maxVisible := height - baseLines - 1
 	start := 0
-	if state.FavCursor >= 6 {
-		start = state.FavCursor - 5
+	if maxVisible > 0 && len(list) > maxVisible {
+		if state.FavCursor >= maxVisible {
+			start = state.FavCursor - maxVisible + 1
+		}
 	}
-	end := start + 6
-	if end > len(state.Favourites) {
-		end = len(state.Favourites)
+	end := start + len(list)
+	if maxVisible > 0 && len(list) > maxVisible {
+		end = start + maxVisible
+	}
+	if end > len(list) {
+		end = len(list)
 	}
 
 	for i := start; i < end; i++ {
-		res := state.Favourites[i]
+		res := list[i]
 		if i == state.FavCursor {
 			b.WriteString(cellStyle.Copy().Foreground(highlight).Bold(true).Render(" > " + res))
 		} else {
@@ -194,7 +267,21 @@ func renderMountsPopup(state models.UIState) string {
 	if width < 40 {
 		width = 40
 	}
-	height := 12
+	list := state.Mounts
+	if state.MountsSearch || state.MountsQuery != "" {
+		list = state.MountsFiltered
+	}
+	baseLines := 3
+	if state.MountsSearch {
+		baseLines = 4
+	}
+	height := baseLines + len(list) + 2
+	if height < 8 {
+		height = 8
+	}
+	if state.Height > 0 && height > state.Height-4 {
+		height = state.Height - 4
+	}
 
 	popupStyle := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
@@ -203,24 +290,35 @@ func renderMountsPopup(state models.UIState) string {
 		Height(height)
 
 	var b strings.Builder
-	b.WriteString(" Mounted drives (Enter to jump, Esc/D to close)\n\n")
+	b.WriteString(" Mounted drives (Enter to jump, / search, Esc/D to close)\n")
+	if state.MountsSearch {
+		b.WriteString(fmt.Sprintf(" /%s\n\n", state.MountsQuery))
+	} else {
+		b.WriteString("\n")
+	}
 
-	if len(state.Mounts) == 0 {
+	if len(list) == 0 {
 		b.WriteString("   (No mounts found)\n")
 		return popupStyle.Render(b.String())
 	}
 
+	maxVisible := height - baseLines - 1
 	start := 0
-	if state.MountCursor >= 8 {
-		start = state.MountCursor - 7
+	if maxVisible > 0 && len(list) > maxVisible {
+		if state.MountCursor >= maxVisible {
+			start = state.MountCursor - maxVisible + 1
+		}
 	}
-	end := start + 8
-	if end > len(state.Mounts) {
-		end = len(state.Mounts)
+	end := start + len(list)
+	if maxVisible > 0 && len(list) > maxVisible {
+		end = start + maxVisible
+	}
+	if end > len(list) {
+		end = len(list)
 	}
 
 	for i := start; i < end; i++ {
-		res := state.Mounts[i]
+		res := list[i]
 		if i == state.MountCursor {
 			b.WriteString(cellStyle.Copy().Foreground(highlight).Bold(true).Render(" > " + res))
 		} else {
@@ -337,60 +435,9 @@ func truncate(s string, maxLen int) string {
 	return string(r[:maxLen-1]) + "…"
 }
 
-func renderPastePrompt(state models.UIState) string {
-	width := 40
-	height := 8
-
-	titleStyle := lipgloss.NewStyle().
-		Bold(true).
-		Foreground(highlight).
-		Align(lipgloss.Center)
-
-	title := titleStyle.Render("Paste Options")
-
-	var content strings.Builder
-	content.WriteString("\n")
-	content.WriteString("  Staged items: " + fmt.Sprintf("%d", len(state.Staged)) + "\n")
-	content.WriteString("\n")
-	content.WriteString("  Press: (c)opy  or  (m)ove\n")
-	content.WriteString("  Press: (esc) to cancel\n")
-	content.WriteString("\n")
-
-	popupStyle := lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(highlight).
-		Width(width).
-		Height(height).
-		Padding(1, 2).
-		Align(lipgloss.Center)
-
-	popup := popupStyle.Render(title + "\n" + content.String())
-	return popup
-}
 
 func renderKeyHelpOverlay(state models.UIState, hints KeyHints, leaderAction string) string {
 	base := renderMillerLayout(state, hints)
-	width := 72
-	if state.Width > 0 && state.Width-8 < width {
-		width = state.Width - 8
-	}
-	if width < 50 {
-		width = 50
-	}
-	height := 16
-	if state.Height > 0 && state.Height-6 < height {
-		height = state.Height - 6
-	}
-	if height < 12 {
-		height = 12
-	}
-
-	panel := lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(highlight).
-		Padding(1, 2).
-		Width(width).
-		Height(height)
 
 	var b strings.Builder
 	b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(highlight).Render("Keyboard Help") + "\n\n")
@@ -406,7 +453,7 @@ func renderKeyHelpOverlay(state models.UIState, hints KeyHints, leaderAction str
 	}
 	b.WriteString("\nPress ? again or Esc to close")
 
-	return lipgloss.JoinVertical(lipgloss.Left, base, panel.Render(b.String()))
+	return lipgloss.JoinVertical(lipgloss.Left, base, b.String())
 }
 
 func renderCommandPaletteOverlay(state models.UIState, hints KeyHints) string {
@@ -497,4 +544,57 @@ func renderMacroRecordingPrompt(state models.UIState) string {
 	b.WriteString("Press enter to start, esc to cancel")
 
 	return lipgloss.JoinVertical(lipgloss.Center, title, promptStyle.Render(b.String()))
+}
+
+func renderMacroPlayOverlay(state models.UIState, hints KeyHints) string {
+	width := state.Width / 2
+	if width < 50 {
+		width = 50
+	}
+	height := 15
+
+	titleStyle := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(highlight).
+		Width(width).
+		Align(lipgloss.Center)
+	title := titleStyle.Render("▶ Play Macro")
+
+	popupStyle := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(highlight).
+		Width(width).
+		Height(height).
+		Padding(1, 2)
+
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf(" > %s\n\n", state.MacroPlayQuery))
+
+	if len(state.MacroPlayResults) == 0 {
+		b.WriteString(cellStyle.Render("No macros match"))
+	} else {
+		start := 0
+		if state.MacroPlayCursor >= 8 {
+			start = state.MacroPlayCursor - 7
+		}
+		end := start + 8
+		if end > len(state.MacroPlayResults) {
+			end = len(state.MacroPlayResults)
+		}
+
+		for i := start; i < end; i++ {
+			name := state.MacroPlayResults[i]
+			
+			if i == state.MacroPlayCursor {
+				b.WriteString(cellStyle.Copy().Foreground(highlight).Bold(true).Render("❯ " + name))
+			} else {
+				b.WriteString(cellStyle.Render("  " + name))
+			}
+			b.WriteString("\n")
+		}
+	}
+
+	b.WriteString(fmt.Sprintf("\n%s/%s ↑/↓  %s enter  %s esc", hints.Up, hints.Down, hints.Enter, hints.Esc))
+
+	return lipgloss.JoinVertical(lipgloss.Center, title, popupStyle.Render(b.String()))
 }
