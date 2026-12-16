@@ -1,7 +1,9 @@
 package util
 
 import (
+	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 )
@@ -10,28 +12,48 @@ import (
 // If the path is relative, it's resolved relative to cwd
 // ~ is expanded to the user's home directory
 func ResolvePath(rawPath string, cwd string) (string, error) {
+	resolved, err := ResolvePathLexical(rawPath, cwd)
+	if err != nil {
+		return "", err
+	}
+	if err := EnsureNoSymlinkLoop(resolved); err != nil {
+		return "", err
+	}
+	return resolved, nil
+}
+
+// ResolvePathLexical expands ~ and joins relative paths without touching the
+// filesystem. Use it when path validation will happen in a background task.
+func ResolvePathLexical(rawPath string, cwd string) (string, error) {
+	if strings.ContainsRune(rawPath, '\x00') || strings.ContainsRune(cwd, '\x00') {
+		return "", fmt.Errorf("path contains a NUL byte")
+	}
 	if rawPath == "" {
 		return cwd, nil
 	}
 
-	// Handle ~ expansion
-	if strings.HasPrefix(rawPath, "~") {
+	// Expand the current home or a named user's home. Unknown ~names stay
+	// literal, matching shell path behavior instead of silently targeting the
+	// current user's home.
+	if rawPath == "~" || strings.HasPrefix(rawPath, "~"+string(filepath.Separator)) {
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return "", err
 		}
-		rawPath = filepath.Join(home, rawPath[1:])
+		rawPath = filepath.Join(home, strings.TrimLeft(rawPath[1:], string(filepath.Separator)))
+	} else if strings.HasPrefix(rawPath, "~") {
+		rest := rawPath[1:]
+		username, suffix, _ := strings.Cut(rest, string(filepath.Separator))
+		if account, err := user.Lookup(username); err == nil {
+			rawPath = filepath.Join(account.HomeDir, suffix)
+		}
 	}
 
 	// Resolve relative paths relative to cwd
 	if !filepath.IsAbs(rawPath) {
 		rawPath = filepath.Join(cwd, rawPath)
 	}
-	resolved := filepath.Clean(rawPath)
-	if err := EnsureNoSymlinkLoop(resolved); err != nil {
-		return "", err
-	}
-	return resolved, nil
+	return filepath.Clean(rawPath), nil
 }
 
 // ResolveMultiplePaths resolves multiple paths with the same logic

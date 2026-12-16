@@ -49,3 +49,34 @@ func BenchmarkListDirMonorepoFixture(b *testing.B) {
 		}
 	})
 }
+
+func BenchmarkListDirLargeDirectory(b *testing.B) {
+	root := b.TempDir()
+	for i := 0; i < 10_000; i++ {
+		name := filepath.Join(root, fmt.Sprintf("file-%05d.txt", i))
+		if err := os.WriteFile(name, []byte("content"), 0o644); err != nil {
+			b.Fatalf("write %s: %v", name, err)
+		}
+	}
+	b.Run("cold", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			InvalidateDirCache(root)
+			if _, err := ListDir(root); err != nil {
+				b.Fatalf("list directory: %v", err)
+			}
+		}
+	})
+	b.Run("warm-cache", func(b *testing.B) {
+		if _, err := ListDir(root); err != nil {
+			b.Fatalf("prime cache: %v", err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := ListDir(root); err != nil {
+				b.Fatalf("list cached directory: %v", err)
+			}
+		}
+	})
+}

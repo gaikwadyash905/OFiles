@@ -1,6 +1,7 @@
 {
   "version": 4,
-  "show_preview_text": false,
+  "show_preview_text": true,
+  "show_sizes": false,
   "favourites": [
     "$HOME/Desktop",
     "$HOME/Downloads",
@@ -10,5 +11,10 @@
     "$HOME/Videos",
     "$HOME/.local/share/Trash/files"
   ],
+  "layout": {
+    "parent": 2,
+    "current": 5,
+    "preview": 3
+  },
   "global_marks": {}
 }

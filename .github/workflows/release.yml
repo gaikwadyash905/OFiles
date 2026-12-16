@@ -1,0 +1,163 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Release test gate
+    runs-on: ubuntu-latest
+    env:
+      OFILES_REQUIRE_FISH: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Unit tests
+        run: go test ./...
+      - name: Race detector
+        run: go test -race ./...
+      - name: Static analysis
+        run: go vet ./...
+      - name: Install Fish for shell integration smoke
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fish
+          fish --version
+      - name: Interactive terminal smoke
+        run: make pty-smoke
+      - name: Multiplexer terminal-type smoke
+        run: make pty-smoke-terminals
+
+  build:
+    name: Package ${{ matrix.goos }}/${{ matrix.goarch }}
+    needs: test
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            archive: tar.gz
+            runner: ubuntu-latest
+          - goos: linux
+            goarch: arm64
+            archive: tar.gz
+            runner: ubuntu-latest
+          - goos: darwin
+            goarch: amd64
+            archive: tar.gz
+            runner: macos-15-intel
+          - goos: darwin
+            goarch: arm64
+            archive: tar.gz
+            runner: macos-15
+          - goos: windows
+            goarch: amd64
+            archive: zip
+            runner: ubuntu-latest
+          - goos: windows
+            goarch: arm64
+            archive: zip
+            runner: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build and package
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          version="${GITHUB_REF_NAME}"
+          package="ofiles-${version}-${GOOS}-${GOARCH}"
+          mkdir -p "dist/${package}/config/themes" "dist/${package}/config/profiles" "dist/${package}/docs" "dist/${package}/scripts"
+          binary="dist/${package}/ofiles"
+          if [ "$GOOS" = windows ]; then binary="${binary}.exe"; fi
+          build_date=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
+          go build -trimpath -ldflags "-s -w -X main.version=${version} -X main.commit=${GITHUB_SHA} -X main.buildDate=${build_date}" -o "$binary" ./cmd/explorer
+          cp README.md LICENSE "dist/${package}/"
+          cp -R docs/. "dist/${package}/docs/"
+          cp -R assets "dist/${package}/"
+          cp config/init.lua config/README.md config/*.json "dist/${package}/config/"
+          cp config/themes/*.lua "dist/${package}/config/themes/"
+          cp config/profiles/*.lua "dist/${package}/config/profiles/"
+          if [ "$GOOS" = windows ]; then
+            cp scripts/install-config.ps1 "dist/${package}/scripts/"
+            (cd dist && zip -qr "${package}.zip" "${package}")
+          else
+            cp scripts/install-config.sh "dist/${package}/scripts/"
+            chmod +x "dist/${package}/scripts/install-config.sh"
+            tar -C dist -czf "dist/${package}.tar.gz" "${package}"
+          fi
+          if [ "$GOOS" = windows ]; then
+            members=$(unzip -Z1 "dist/${package}.zip")
+            config_seeder="${package}/scripts/install-config.ps1"
+            executable="${package}/ofiles.exe"
+          else
+            members=$(tar -tzf "dist/${package}.tar.gz")
+            config_seeder="${package}/scripts/install-config.sh"
+            executable="${package}/ofiles"
+          fi
+          for required in "${package}/README.md" "${package}/LICENSE" "${package}/docs/configuration.md" "${package}/config/init.lua" "$config_seeder" "$executable"; do
+            printf '%s\n' "$members" | grep -Fxq "$required"
+          done
+          for theme in config/themes/*.lua; do
+            printf '%s\n' "$members" | grep -Fxq "${package}/${theme}"
+          done
+          for profile in config/profiles/*.lua; do
+            printf '%s\n' "$members" | grep -Fxq "${package}/${profile}"
+          done
+          archive_check="${RUNNER_TEMP}/ofiles-archive-check-${GOOS}-${GOARCH}"
+          user_config="${archive_check}/user-config/ofiles"
+          mkdir -p "$archive_check/extracted"
+          if [ "$GOOS" = windows ]; then
+            unzip -q "dist/${package}.zip" -d "$archive_check/extracted"
+          else
+            tar -xzf "dist/${package}.tar.gz" -C "$archive_check/extracted"
+          fi
+          extracted="${archive_check}/extracted/${package}"
+          python3 scripts/check_markdown_links.py --root "$extracted"
+          if [ "$GOOS" != windows ]; then
+            "$extracted/scripts/install-config.sh" --config-dir "$user_config"
+            test -f "$user_config/init.lua"
+            test -f "$user_config/themes/catppuccin-mocha.lua"
+            test -f "$user_config/profiles/developer.lua"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ofiles-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/ofiles-*.${{ matrix.archive }}
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ofiles-*
+          path: dist
+          merge-multiple: true
+      - name: Create checksums
+        run: sha256sum dist/ofiles-* > dist/SHA256SUMS.txt
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --title "OFiles $GITHUB_REF_NAME" --generate-notes
+          fi

@@ -3,6 +3,7 @@ package util
 import (
 	"errors"
 	"os"
+	"os/user"
 	"path/filepath"
 	"testing"
 )
@@ -132,5 +133,36 @@ func TestResolvePathRejectsSymlinkLoop(t *testing.T) {
 	}
 	if !errors.Is(err, ErrSymlinkLoop) {
 		t.Fatalf("expected ErrSymlinkLoop, got %v", err)
+	}
+}
+
+func TestResolvePathRejectsNULBytes(t *testing.T) {
+	for _, tc := range []struct{ path, cwd string }{
+		{path: "bad\x00name", cwd: "/tmp"},
+		{path: "valid", cwd: "/tmp\x00bad"},
+	} {
+		if resolved, err := ResolvePath(tc.path, tc.cwd); err == nil {
+			t.Errorf("ResolvePath(%q, %q) = %q, want NUL error", tc.path, tc.cwd, resolved)
+		}
+	}
+}
+
+func TestResolvePathTildeUserExpansion(t *testing.T) {
+	cwd := t.TempDir()
+	current, err := user.Current()
+	if err != nil {
+		t.Skipf("current user lookup unavailable: %v", err)
+	}
+	got, err := ResolvePathLexical("~"+current.Username+string(filepath.Separator)+"work", cwd)
+	want := filepath.Join(current.HomeDir, "work")
+	if err != nil || got != want {
+		t.Fatalf("named home expansion = %q, %v; want %q", got, err, want)
+	}
+
+	unknown := "~ofiles-user-that-does-not-exist-9d02/work"
+	got, err = ResolvePathLexical(unknown, cwd)
+	want = filepath.Join(cwd, unknown)
+	if err != nil || got != want {
+		t.Fatalf("unknown tilde path = %q, %v; want literal %q", got, err, want)
 	}
 }

@@ -7,6 +7,29 @@ on:
   pull_request:
 
 jobs:
+  platform-build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: windows
+            goarch: amd64
+          - goos: windows
+            goarch: arm64
+          - goos: darwin
+            goarch: arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Cross-build ${{ matrix.goos }}/${{ matrix.goarch }}
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: go build ./...
+
   unit:
     runs-on: ubuntu-latest
     steps:
@@ -16,6 +39,191 @@ jobs:
           go-version-file: go.mod
       - name: Unit tests
         run: go test ./...
+      - name: Check local documentation links
+        run: python3 scripts/check_markdown_links.py
+      - name: Verify search screenshot matches the rendered UI snapshot
+        run: |
+          python3 scripts/render_snapshot_svg.py internal/ui/testdata/snapshots/search.snap "${RUNNER_TEMP}/search-mode.svg"
+          cmp "${RUNNER_TEMP}/search-mode.svg" assets/screenshots/search_mode.svg
+      - name: Verify fuzzy-finder screenshot matches the rendered UI snapshot
+        run: |
+          python3 scripts/render_fzf_snapshot_svg.py internal/ui/testdata/snapshots/finder.snap "${RUNNER_TEMP}/fuzzy-finder.svg"
+          cmp "${RUNNER_TEMP}/fuzzy-finder.svg" assets/screenshots/fuzzy_finder.svg
+      - name: Verify Lua palette gallery matches bundled themes
+        run: |
+          python3 scripts/render_theme_gallery.py config/themes "${RUNNER_TEMP}/theme-gallery.svg"
+          cmp "${RUNNER_TEMP}/theme-gallery.svg" docs/theme-gallery.svg
+
+  pty-smoke:
+    runs-on: ubuntu-latest
+    env:
+      OFILES_REQUIRE_FISH: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Fish for shell integration smoke
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fish
+          fish --version
+      - name: First-run interactive terminal smoke
+        run: make pty-smoke
+      - name: Multiplexer terminal-type smoke
+        run: make pty-smoke-terminals
+      - name: Source launcher terminal smoke
+        run: |
+          python3 scripts/pty_smoke.py ./ofiles
+          python3 scripts/pty_smoke.py ./explorer
+
+  install-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Stage and verify install artifacts
+        run: |
+          stage="${RUNNER_TEMP}/ofiles-install"
+          make install DESTDIR="$stage" PREFIX=/usr/local
+          test -x "$stage/usr/local/bin/ofiles"
+          test -f "$stage/usr/local/share/applications/ofiles.desktop"
+          test -f "$stage/usr/local/share/ofiles/config/init.lua"
+          for theme in config/themes/*.lua; do
+            test -f "$stage/usr/local/share/ofiles/config/themes/$(basename "$theme")"
+          done
+          for profile in config/profiles/*.lua; do
+            test -f "$stage/usr/local/share/ofiles/config/profiles/$(basename "$profile")"
+          done
+          "$stage/usr/local/bin/ofiles" --version
+      - name: Seed and load the installed Lua profile
+        run: |
+          stage="${RUNNER_TEMP}/ofiles-install"
+          user_config="${RUNNER_TEMP}/ofiles-user-config"
+          make install-config DESTDIR="$stage" PREFIX=/usr/local CONFIG_DIR="$user_config"
+          test -f "$user_config/init.lua"
+          for theme in config/themes/*.lua; do
+            test -f "$user_config/themes/$(basename "$theme")"
+          done
+          for profile in config/profiles/*.lua; do
+            test -f "$user_config/profiles/$(basename "$profile")"
+          done
+          printf '\n-- keep-user-init-edit\n' >> "$user_config/init.lua"
+          printf '\n-- keep-user-theme-edit\n' >> "$user_config/themes/catppuccin-mocha.lua"
+          make install-config DESTDIR="$stage" PREFIX=/usr/local CONFIG_DIR="$user_config"
+          grep -Fq -- '-- keep-user-init-edit' "$user_config/init.lua"
+          grep -Fq -- '-- keep-user-theme-edit' "$user_config/themes/catppuccin-mocha.lua"
+          "$stage/usr/local/bin/ofiles" --headless --jsonl --list --deterministic \
+            --config "$user_config/config.json" --cwd "$RUNNER_TEMP" >/dev/null
+          for profile in compact developer light plain; do
+            printf 'return require("profiles.%s")\n' "$profile" > "$user_config/init.lua"
+            "$stage/usr/local/bin/ofiles" --headless --jsonl --list --deterministic \
+              --config "$user_config/config.json" --cwd "$RUNNER_TEMP" >/dev/null
+          done
+      - name: Preserve dangling config symlinks while seeding
+        run: |
+          stage="${RUNNER_TEMP}/ofiles-install"
+          user_config="${RUNNER_TEMP}/ofiles-symlink-config"
+          mkdir -p "$user_config/themes" "$user_config/profiles"
+          ln -s missing-init.lua "$user_config/init.lua"
+          ln -s missing-theme.lua "$user_config/themes/catppuccin-mocha.lua"
+          ln -s missing-profile.lua "$user_config/profiles/plain.lua"
+          make install-config DESTDIR="$stage" PREFIX=/usr/local CONFIG_DIR="$user_config"
+          test -L "$user_config/init.lua"
+          test -L "$user_config/themes/catppuccin-mocha.lua"
+          test -L "$user_config/profiles/plain.lua"
+      - name: Verify platform config install defaults
+        run: |
+          linux_config="${RUNNER_TEMP}/ofiles-xdg/ofiles"
+          mac_home="${RUNNER_TEMP}/ofiles-macos-home"
+          make -n install-config XDG_CONFIG_HOME="${RUNNER_TEMP}/ofiles-xdg" PREFIX=/usr/local \
+            | grep -F "${linux_config}/init.lua"
+          make -n install-config UNAME_S=Darwin HOME="${mac_home}" PREFIX=/usr/local \
+            | grep -F "${mac_home}/Library/Application Support/ofiles/init.lua"
+      - name: Verify portable archive config seeder
+        run: |
+          package="${RUNNER_TEMP}/ofiles-release-package"
+          user_config="${RUNNER_TEMP}/ofiles-release-user-config"
+          mkdir -p "$package/config" "$package/scripts"
+          cp config/init.lua "$package/config/"
+          cp -R config/themes "$package/config/"
+          cp -R config/profiles "$package/config/"
+          cp scripts/install-config.sh "$package/scripts/"
+          "$package/scripts/install-config.sh" --config-dir "$user_config"
+          test -f "$user_config/init.lua"
+          test "$(find "$user_config/themes" -type f -name '*.lua' | wc -l)" -eq "$(find config/themes -type f -name '*.lua' | wc -l)"
+          test "$(find "$user_config/profiles" -type f -name '*.lua' | wc -l)" -eq "$(find config/profiles -type f -name '*.lua' | wc -l)"
+          printf '\n-- keep-release-user-edit\n' >> "$user_config/init.lua"
+          "$package/scripts/install-config.sh" --config-dir "$user_config"
+          grep -Fq -- '-- keep-release-user-edit' "$user_config/init.lua"
+
+  native-platform-tests:
+    name: Native tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Unit tests on native platform
+        run: go test ./...
+      - name: Native executable version smoke
+        run: go run ./cmd/explorer --version
+      - name: Native headless filesystem smoke
+        run: go run ./cmd/explorer --headless --jsonl --list --deterministic --no-config --cwd "${{ runner.temp }}"
+      - name: Native interactive terminal smoke
+        if: runner.os == 'macOS'
+        run: make pty-smoke
+      - name: Seed Windows Lua config without replacing edits
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $package = Join-Path $env:RUNNER_TEMP 'ofiles-release-windows'
+          $config = Join-Path $env:RUNNER_TEMP 'ofiles-user-config'
+          New-Item -ItemType Directory -Path (Join-Path $package 'config') -Force | Out-Null
+          New-Item -ItemType Directory -Path (Join-Path $package 'scripts') -Force | Out-Null
+          Copy-Item config/init.lua (Join-Path $package 'config/init.lua')
+          Copy-Item config/themes (Join-Path $package 'config/themes') -Recurse
+          Copy-Item config/profiles (Join-Path $package 'config/profiles') -Recurse
+          Copy-Item scripts/install-config.ps1 (Join-Path $package 'scripts/install-config.ps1')
+          $installer = Join-Path $package 'scripts/install-config.ps1'
+          & $installer -ConfigDir $config
+          if (-not (Test-Path (Join-Path $config 'init.lua'))) { throw 'init.lua was not installed' }
+          $themes = Get-ChildItem (Join-Path $config 'themes') -Filter '*.lua' -File
+          $sourceThemes = Get-ChildItem 'config/themes' -Filter '*.lua' -File
+          if ($themes.Count -ne $sourceThemes.Count) { throw "Expected $($sourceThemes.Count) themes, found $($themes.Count)" }
+          foreach ($theme in $sourceThemes) {
+            if (-not (Test-Path (Join-Path (Join-Path $config 'themes') $theme.Name))) { throw "Theme was not installed: $($theme.Name)" }
+          }
+          $profiles = Get-ChildItem (Join-Path $config 'profiles') -Filter '*.lua' -File
+          $sourceProfiles = Get-ChildItem 'config/profiles' -Filter '*.lua' -File
+          if ($profiles.Count -ne $sourceProfiles.Count) { throw "Expected $($sourceProfiles.Count) profiles, found $($profiles.Count)" }
+          foreach ($profile in $sourceProfiles) {
+            if (-not (Test-Path (Join-Path (Join-Path $config 'profiles') $profile.Name))) { throw "Profile was not installed: $($profile.Name)" }
+          }
+          $junctionTarget = Join-Path $env:RUNNER_TEMP 'ofiles-dangling-junction-target'
+          $junctionPath = Join-Path $config 'themes/nord.lua'
+          New-Item -ItemType Directory -Path $junctionTarget -Force | Out-Null
+          Remove-Item -LiteralPath $junctionPath -Force
+          New-Item -ItemType Junction -Path $junctionPath -Target $junctionTarget | Out-Null
+          Remove-Item -LiteralPath $junctionTarget -Recurse -Force
+          & $installer -ConfigDir $config
+          $themeEntries = [System.IO.Directory]::EnumerateFileSystemEntries((Join-Path $config 'themes')) |
+            ForEach-Object { [System.IO.Path]::GetFileName($_) }
+          if ($themeEntries -notcontains 'nord.lua' -or (Test-Path -LiteralPath $junctionPath)) { throw 'Dangling theme junction was replaced while seeding' }
+          Add-Content (Join-Path $config 'init.lua') "`n-- preserve-user-edit"
+          Add-Content (Join-Path $config 'themes/catppuccin-mocha.lua') "`n-- preserve-theme-edit"
+          Add-Content (Join-Path $config 'profiles/developer.lua') "`n-- preserve-profile-edit"
+          & $installer -ConfigDir $config
+          if (-not (Select-String -Path (Join-Path $config 'init.lua') -SimpleMatch '-- preserve-user-edit' -Quiet)) { throw 'init.lua edit was overwritten' }
+          if (-not (Select-String -Path (Join-Path $config 'themes/catppuccin-mocha.lua') -SimpleMatch '-- preserve-theme-edit' -Quiet)) { throw 'theme edit was overwritten' }
+          if (-not (Select-String -Path (Join-Path $config 'profiles/developer.lua') -SimpleMatch '-- preserve-profile-edit' -Quiet)) { throw 'profile edit was overwritten' }
 
   race:
     runs-on: ubuntu-latest
@@ -47,4 +255,5 @@ jobs:
       - name: Fuzz parser/path resolver (smoke)
         run: |
           go test ./internal/ui -run=^$ -fuzz=FuzzParseCommandArgs -fuzztime=20s
+          go test ./internal/ui -run=^$ -fuzz=FuzzExpandCreateItems -fuzztime=20s
           go test ./internal/util -run=^$ -fuzz=FuzzResolvePath -fuzztime=20s

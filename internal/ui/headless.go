@@ -37,34 +37,42 @@ type HeadlessOptions struct {
 }
 
 type headlessEntry struct {
-	Name  string `json:"name"`
-	IsDir bool   `json:"is_dir"`
+	Name             string `json:"name"`
+	NameBase64       string `json:"name_base64,omitempty"`
+	IsDir            bool   `json:"is_dir"`
+	IsSymlink        bool   `json:"is_symlink,omitempty"`
+	LinkTarget       string `json:"link_target,omitempty"`
+	LinkTargetBase64 string `json:"link_target_base64,omitempty"`
 }
 
 type headlessGitEntry struct {
-	Path string `json:"path"`
-	Code string `json:"code"`
+	Path       string `json:"path"`
+	PathBase64 string `json:"path_base64,omitempty"`
+	Code       string `json:"code"`
 }
 
 type headlessEvent struct {
-	Schema     int                  `json:"schema"`
-	Event      string               `json:"event"`
-	Command    string               `json:"command,omitempty"`
-	Cwd        string               `json:"cwd,omitempty"`
-	Path       string               `json:"path,omitempty"`
-	Message    string               `json:"message,omitempty"`
-	Error      string               `json:"error,omitempty"`
-	ExitCode   int                  `json:"exit_code,omitempty"`
-	Entries    []headlessEntry      `json:"entries,omitempty"`
-	GitStatus  []headlessGitEntry   `json:"git_status,omitempty"`
-	Conflicts  []string             `json:"conflicts,omitempty"`
-	Branch     string               `json:"branch,omitempty"`
-	RepoRoot   string               `json:"repo_root,omitempty"`
-	Complete   bool                 `json:"complete,omitempty"`
-	Operation  *fs.OperationOutcome `json:"operation,omitempty"`
-	Branches   []string             `json:"branches,omitempty"`
-	Version    int                  `json:"config_version,omitempty"`
-	DurationMS int64                `json:"duration_ms,omitempty"`
+	Schema         int                  `json:"schema"`
+	Event          string               `json:"event"`
+	Command        string               `json:"command,omitempty"`
+	Cwd            string               `json:"cwd,omitempty"`
+	CwdBase64      string               `json:"cwd_base64,omitempty"`
+	Path           string               `json:"path,omitempty"`
+	PathBase64     string               `json:"path_base64,omitempty"`
+	Message        string               `json:"message,omitempty"`
+	Error          string               `json:"error,omitempty"`
+	ExitCode       int                  `json:"exit_code,omitempty"`
+	Entries        []headlessEntry      `json:"entries,omitempty"`
+	GitStatus      []headlessGitEntry   `json:"git_status,omitempty"`
+	Conflicts      []string             `json:"conflicts,omitempty"`
+	Branch         string               `json:"branch,omitempty"`
+	RepoRoot       string               `json:"repo_root,omitempty"`
+	RepoRootBase64 string               `json:"repo_root_base64,omitempty"`
+	Complete       bool                 `json:"complete,omitempty"`
+	Operation      *fs.OperationOutcome `json:"operation,omitempty"`
+	Branches       []string             `json:"branches,omitempty"`
+	Version        int                  `json:"config_version,omitempty"`
+	DurationMS     int64                `json:"duration_ms,omitempty"`
 }
 
 type headlessRunner struct {
@@ -106,7 +114,13 @@ func RunHeadless(opts HeadlessOptions, stdout, stderr io.Writer) int {
 				configPath = "config/default.json"
 			}
 		}
-		cfg = config.LoadOrDefault(configPath)
+		loaded, loadErr := config.LoadOrDefault(configPath)
+		if loadErr != nil {
+			fmt.Fprintf(stderr, "warning: settings could not be loaded; using defaults: %v\n", loadErr)
+			cfg = config.Default()
+		} else {
+			cfg = loaded
+		}
 	}
 	if cfg == nil {
 		cfg = config.Default()
@@ -267,7 +281,7 @@ func (r *headlessRunner) runCommand(commandLine string) error {
 			return err
 		}
 		for _, target := range paths {
-			if err := fs.CreateFile(target); err != nil {
+			if err := fs.Touch(target); err != nil {
 				return err
 			}
 		}
@@ -282,10 +296,16 @@ func (r *headlessRunner) runCommand(commandLine string) error {
 		}
 		return fs.Delete(target)
 	case "pdel":
-		if len(args) < 2 {
-			return fmt.Errorf("%w: usage: pdel <file>", headlessErrUsage)
+		var rawPath string
+		switch {
+		case len(args) == 3 && args[1] == "--confirm=DELETE":
+			rawPath = args[2]
+		case len(args) == 4 && args[1] == "--confirm" && args[2] == "DELETE":
+			rawPath = args[3]
+		default:
+			return fmt.Errorf("%w: usage: pdel --confirm=DELETE <path>", headlessErrUsage)
 		}
-		target, err := util.ResolvePath(args[1], r.cwd)
+		target, err := util.ResolvePath(rawPath, r.cwd)
 		if err != nil {
 			return err
 		}
@@ -341,6 +361,9 @@ func (r *headlessRunner) runCommand(commandLine string) error {
 }
 
 func (r *headlessRunner) runCopyMove(action string, args []string, move bool) error {
+	if hasFileOpFlag(args, "--workers", "--resume", "--no-resume") {
+		return fmt.Errorf("%w: --workers and --resume are available only for interactive background jobs", headlessErrUsage)
+	}
 	opts, operands, err := parseFileOpArgs(args, fileOpOptionsFromConfig(r.cfg.FileOps))
 	if err != nil {
 		return err
@@ -380,6 +403,26 @@ func (r *headlessRunner) runCopyMove(action string, args []string, move bool) er
 	}
 	r.emit(headlessEvent{Schema: 1, Event: action + "_done", Cwd: r.cwd, Message: outcome.ResolvedDestination, Operation: &outcome, Version: r.cfg.Version})
 	return nil
+}
+
+func hasFileOpFlag(args []string, flags ...string) bool {
+	wanted := make(map[string]bool, len(flags))
+	for _, flag := range flags {
+		wanted[flag] = true
+	}
+	for _, arg := range args {
+		if arg == "--" {
+			return false
+		}
+		key := arg
+		if separator := strings.IndexByte(key, '='); separator >= 0 {
+			key = key[:separator]
+		}
+		if wanted[key] {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *headlessRunner) stagePath(args []string) error {
@@ -426,7 +469,14 @@ func (r *headlessRunner) resolveGitPath(raw string) (string, error) {
 func (r *headlessRunner) emitList(entries []models.FileInfo) {
 	out := make([]headlessEntry, 0, len(entries))
 	for _, entry := range entries {
-		out = append(out, headlessEntry{Name: entry.Name, IsDir: entry.IsDir})
+		out = append(out, headlessEntry{
+			Name:             entry.Name,
+			NameBase64:       util.Base64IfInvalidUTF8(entry.Name),
+			IsDir:            entry.IsDir,
+			IsSymlink:        entry.IsSymlink,
+			LinkTarget:       entry.LinkTarget,
+			LinkTargetBase64: util.Base64IfInvalidUTF8(entry.LinkTarget),
+		})
 	}
 	if r.jsonl {
 		r.emit(headlessEvent{Schema: 1, Event: "list", Cwd: r.cwd, Entries: out, Version: r.cfg.Version})
@@ -457,7 +507,7 @@ func (r *headlessRunner) emitGitStatus() error {
 	sort.Strings(statusKeys)
 	entries := make([]headlessGitEntry, 0, len(statusKeys))
 	for _, path := range statusKeys {
-		entries = append(entries, headlessGitEntry{Path: path, Code: snapshot.Status[path]})
+		entries = append(entries, headlessGitEntry{Path: path, PathBase64: util.Base64IfInvalidUTF8(path), Code: snapshot.Status[path]})
 	}
 	r.emit(headlessEvent{
 		Schema:    1,
@@ -481,6 +531,9 @@ func (r *headlessRunner) emit(event headlessEvent) {
 	if event.Version == 0 {
 		event.Version = r.cfg.Version
 	}
+	event.CwdBase64 = util.Base64IfInvalidUTF8(event.Cwd)
+	event.PathBase64 = util.Base64IfInvalidUTF8(event.Path)
+	event.RepoRootBase64 = util.Base64IfInvalidUTF8(event.RepoRoot)
 	if r.jsonl {
 		_ = r.writeJSONLine(r.stdout, event)
 		if r.telemetry != nil {

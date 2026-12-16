@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="768" viewBox="0 0 900 768">
+<rect width="100%" height="100%" fill="#11111b"/>
+<text x="20" y="31" fill="#cdd6f4" font-family="DejaVu Sans, sans-serif" font-size="22" font-weight="700">OFiles · bundled Lua palettes</text>
+<text x="20" y="51" fill="#a6adc8" font-family="DejaVu Sans, sans-serif" font-size="12">Each swatch comes from the corresponding installed themes/*.lua module.</text>
+<rect x="20" y="64" width="420" height="160" rx="10" fill="#eff1f5" stroke="#6c6f85" stroke-width="1.5"/>
+<text x="36" y="89" fill="#4c4f69" font-family="DejaVu Sans, sans-serif" font-size="16" font-weight="700">Catppuccin Latte</text>
+<rect x="36" y="102" width="388" height="39" rx="5" fill="#e6e9ef"/>
+<text x="48" y="119" fill="#6c6f85" font-family="DejaVu Sans Mono, monospace" font-size="10">~/src/project</text>
+<rect x="44" y="124" width="372" height="14" rx="3" fill="#ccd0da"/>
+<text x="50" y="135" fill="#8839ef" font-family="DejaVu Sans Mono, monospace" font-size="10" font-weight="700">▸ app.go</text>
+<text x="36" y="161" fill="#6c6f85" font-family="DejaVu Sans Mono, monospace" font-size="10">require(&quot;themes.catppuccin-latte&quot;)</text>
+<rect x="36" y="172" width="42" height="12" rx="3" fill="#8839ef"/>
+<rect x="86" y="172" width="42" height="12" rx="3" fill="#04a5e5"/>
+<rect x="136" y="172" width="42" height="12" rx="3" fill="#40a02b"/>
+<rect x="186" y="172" width="42" height="12" rx="3" fill="#df8e1d"/>
+<rect x="236" y="172" width="42" height="12" rx="3" fill="#d20f39"/>
+<text x="36" y="207" fill="#4c4f69" font-family="DejaVu Sans Mono, monospace" font-size="9">palette accents · reload live with :reload-config</text>
+<rect x="460" y="64" width="420" height="160" rx="10" fill="#1e1e2e" stroke="#6c7086" stroke-width="1.5"/>
+<text x="476" y="89" fill="#cdd6f4" font-family="DejaVu Sans, sans-serif" font-size="16" font-weight="700">Catppuccin Mocha</text>
+<rect x="476" y="102" width="388" height="39" rx="5" fill="#181825"/>
+<text x="488" y="119" fill="#6c7086" font-family="DejaVu Sans Mono, monospace" font-size="10">~/src/project</text>
+<rect x="484" y="124" width="372" height="14" rx="3" fill="#313244"/>
+<text x="490" y="135" fill="#cba6f7" font-family="DejaVu Sans Mono, monospace" font-size="10" font-weight="700">▸ app.go</text>
+<text x="476" y="161" fill="#6c7086" font-family="DejaVu Sans Mono, monospace" font-size="10">require(&quot;themes.catppuccin-mocha&quot;)</text>
+<rect x="476" y="172" width="42" height="12" rx="3" fill="#cba6f7"/>
+<rect x="526" y="172" width="42" height="12" rx="3" fill="#89dceb"/>
+<rect x="576" y="172" width="42" height="12" rx="3" fill="#a6e3a1"/>
+<rect x="626" y="172" width="42" height="12" rx="3" fill="#f9e2af"/>
+<rect x="676" y="172" width="42" height="12" rx="3" fill="#f38ba8"/>
+<text x="476" y="207" fill="#cdd6f4" font-family="DejaVu Sans Mono, monospace" font-size="9">palette accents · reload live with :reload-config</text>
+<rect x="20" y="240" width="420" height="160" rx="10" fill="#2d353b" stroke="#859289" stroke-width="1.5"/>
+<text x="36" y="265" fill="#d3c6aa" font-family="DejaVu Sans, sans-serif" font-size="16" font-weight="700">Everforest Dark</text>
+<rect x="36" y="278" width="388" height="39" rx="5" fill="#343f44"/>
+<text x="48" y="295" fill="#859289" font-family="DejaVu Sans Mono, monospace" font-size="10">~/src/project</text>
+<rect x="44" y="300" width="372" height="14" rx="3" fill="#475258"/>
+<text x="50" y="311" fill="#d699b6" font-family="DejaVu Sans Mono, monospace" font-size="10" font-weight="700">▸ app.go</text>
+<text x="36" y="337" fill="#859289" font-family="DejaVu Sans Mono, monospace" font-size="10">require(&quot;themes.everforest&quot;)</text>
+<rect x="36" y="348" width="42" height="12" rx="3" fill="#d699b6"/>
+<rect x="86" y="348" width="42" height="12" rx="3" fill="#83c092"/>
+<rect x="136" y="348" width="42" height="12" rx="3" fill="#a7c080"/>
+<rect x="186" y="348" width="42" height="12" rx="3" fill="#dbbc7f"/>
+<rect x="236" y="348" width="42" height="12" rx="3" fill="#e67e80"/>
+<text x="36" y="383" fill="#d3c6aa" font-family="DejaVu Sans Mono, monospace" font-size="9">palette accents · reload live with :reload-config</text>
+<rect x="460" y="240" width="420" height="160" rx="10" fill="#282828" stroke="#928374" stroke-width="1.5"/>
+<text x="476" y="265" fill="#ebdbb2" font-family="DejaVu Sans, sans-serif" font-size="16" font-weight="700">Gruvbox Dark</text>
+<rect x="476" y="278" width="388" height="39" rx="5" fill="#3c3836"/>
+<text x="488" y="295" fill="#928374" font-family="DejaVu Sans Mono, monospace" font-size="10">~/src/project</text>
+<rect x="484" y="300" width="372" height="14" rx="3" fill="#d5c4a1"/>
+<text x="490" y="311" fill="#d3869b" font-family="DejaVu Sans Mono, monospace" font-size="10" font-weight="700">▸ app.go</text>
+<text x="476" y="337" fill="#928374" font-family="DejaVu Sans Mono, monospace" font-size="10">require(&quot;themes.gruvbox-dark&quot;)</text>
+<rect x="476" y="348" width="42" height="12" rx="3" fill="#d3869b"/>
+<rect x="526" y="348" width="42" height="12" rx="3" fill="#8ec07c"/>
+<rect x="576" y="348" width="42" height="12" rx="3" fill="#b8bb26"/>
+<rect x="626" y="348" width="42" height="12" rx="3" fill="#fabd2f"/>
+<rect x="676" y="348" width="42" height="12" rx="3" fill="#fb4934"/>
+<text x="476" y="383" fill="#ebdbb2" font-family="DejaVu Sans Mono, monospace" font-size="9">palette accents · reload live with :reload-config</text>
+<rect x="20" y="416" width="420" height="160" rx="10" fill="#1f1f28" stroke="#727169" stroke-width="1.5"/>
+<text x="36" y="441" fill="#dcd7ba" font-family="DejaVu Sans, sans-serif" font-size="16" font-weight="700">Kanagawa Wave</text>
+<rect x="36" y="454" width="388" height="39" rx="5" fill="#16161d"/>
+<text x="48" y="471" fill="#727169" font-family="DejaVu Sans Mono, monospace" font-size="10">~/src/project</text>
+<rect x="44" y="476" width="372" height="14" rx="3" fill="#363646"/>
+<text x="50" y="487" fill="#957fb8" font-family="DejaVu Sans Mono, monospace" font-size="10" font-weight="700">▸ app.go</text>
+<text x="36" y="513" fill="#727169" font-family="DejaVu Sans Mono, monospace" font-size="10">require(&quot;themes.kanagawa&quot;)</text>
+<rect x="36" y="524" width="42" height="12" rx="3" fill="#957fb8"/>
+<rect x="86" y="524" width="42" height="12" rx="3" fill="#7e9cd8"/>
+<rect x="136" y="524" width="42" height="12" rx="3" fill="#98bb6c"/>
+<rect x="186" y="524" width="42" height="12" rx="3" fill="#e6c384"/>
+<rect x="236" y="524" width="42" height="12" rx="3" fill="#e82424"/>
+<text x="36" y="559" fill="#dcd7ba" font-family="DejaVu Sans Mono, monospace" font-size="9">palette accents · reload live with :reload-config</text>
+<rect x="460" y="416" width="420" height="160" rx="10" fill="#2e3440" stroke="#616e88" stroke-width="1.5"/>
+<text x="476" y="441" fill="#eceff4" font-family="DejaVu Sans, sans-serif" font-size="16" font-weight="700">Nord</text>
+<rect x="476" y="454" width="388" height="39" rx="5" fill="#3b4252"/>
+<text x="488" y="471" fill="#616e88" font-family="DejaVu Sans Mono, monospace" font-size="10">~/src/project</text>
+<rect x="484" y="476" width="372" height="14" rx="3" fill="#d8dee9"/>
+<text x="490" y="487" fill="#81a1c1" font-family="DejaVu Sans Mono, monospace" font-size="10" font-weight="700">▸ app.go</text>
+<text x="476" y="513" fill="#616e88" font-family="DejaVu Sans Mono, monospace" font-size="10">require(&quot;themes.nord&quot;)</text>
+<rect x="476" y="524" width="42" height="12" rx="3" fill="#81a1c1"/>
+<rect x="526" y="524" width="42" height="12" rx="3" fill="#88c0d0"/>
+<rect x="576" y="524" width="42" height="12" rx="3" fill="#a3be8c"/>
+<rect x="626" y="524" width="42" height="12" rx="3" fill="#ebcb8b"/>
+<rect x="676" y="524" width="42" height="12" rx="3" fill="#bf616a"/>
+<text x="476" y="559" fill="#eceff4" font-family="DejaVu Sans Mono, monospace" font-size="9">palette accents · reload live with :reload-config</text>
+<rect x="20" y="592" width="420" height="160" rx="10" fill="#191724" stroke="#6e6a86" stroke-width="1.5"/>
+<text x="36" y="617" fill="#e0def4" font-family="DejaVu Sans, sans-serif" font-size="16" font-weight="700">Rosé Pine</text>
+<rect x="36" y="630" width="388" height="39" rx="5" fill="#1f1d2e"/>
+<text x="48" y="647" fill="#6e6a86" font-family="DejaVu Sans Mono, monospace" font-size="10">~/src/project</text>
+<rect x="44" y="652" width="372" height="14" rx="3" fill="#393552"/>
+<text x="50" y="663" fill="#c4a7e7" font-family="DejaVu Sans Mono, monospace" font-size="10" font-weight="700">▸ app.go</text>
+<text x="36" y="689" fill="#6e6a86" font-family="DejaVu Sans Mono, monospace" font-size="10">require(&quot;themes.rose-pine&quot;)</text>
+<rect x="36" y="700" width="42" height="12" rx="3" fill="#c4a7e7"/>
+<rect x="86" y="700" width="42" height="12" rx="3" fill="#9ccfd8"/>
+<rect x="136" y="700" width="42" height="12" rx="3" fill="#31748f"/>
+<rect x="186" y="700" width="42" height="12" rx="3" fill="#f6c177"/>
+<rect x="236" y="700" width="42" height="12" rx="3" fill="#eb6f92"/>
+<text x="36" y="735" fill="#e0def4" font-family="DejaVu Sans Mono, monospace" font-size="9">palette accents · reload live with :reload-config</text>
+<rect x="460" y="592" width="420" height="160" rx="10" fill="#1a1b26" stroke="#565f89" stroke-width="1.5"/>
+<text x="476" y="617" fill="#c0caf5" font-family="DejaVu Sans, sans-serif" font-size="16" font-weight="700">Tokyo Night</text>
+<rect x="476" y="630" width="388" height="39" rx="5" fill="#292e42"/>
+<text x="488" y="647" fill="#565f89" font-family="DejaVu Sans Mono, monospace" font-size="10">~/src/project</text>
+<rect x="484" y="652" width="372" height="14" rx="3" fill="#d5d6db"/>
+<text x="490" y="663" fill="#7aa2f7" font-family="DejaVu Sans Mono, monospace" font-size="10" font-weight="700">▸ app.go</text>
+<text x="476" y="689" fill="#565f89" font-family="DejaVu Sans Mono, monospace" font-size="10">require(&quot;themes.tokyo-night&quot;)</text>
+<rect x="476" y="700" width="42" height="12" rx="3" fill="#7aa2f7"/>
+<rect x="526" y="700" width="42" height="12" rx="3" fill="#7dcfff"/>
+<rect x="576" y="700" width="42" height="12" rx="3" fill="#9ece6a"/>
+<rect x="626" y="700" width="42" height="12" rx="3" fill="#e0af68"/>
+<rect x="676" y="700" width="42" height="12" rx="3" fill="#f7768e"/>
+<text x="476" y="735" fill="#c0caf5" font-family="DejaVu Sans Mono, monospace" font-size="9">palette accents · reload live with :reload-config</text>
+</svg>

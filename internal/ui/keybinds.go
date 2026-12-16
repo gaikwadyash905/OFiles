@@ -20,6 +20,9 @@ type KeyMap struct {
 	Tab          key.Binding
 	Backspace    key.Binding
 	Preview      key.Binding
+	ToggleSizes  key.Binding
+	PreviewDown  key.Binding
+	PreviewUp    key.Binding
 	Stage        key.Binding
 	Paste        key.Binding
 	NewItem      key.Binding
@@ -32,15 +35,21 @@ type KeyMap struct {
 	GitConflicts key.Binding
 	Help         key.Binding
 	Repeat       key.Binding
+	Undo         key.Binding
 	Back         key.Binding
 	Forward      key.Binding
 	Leader       key.Binding
 	Palette      key.Binding
+	Find         key.Binding
+	FinderUp     key.Binding
+	FinderDown   key.Binding
 	MacroRecord  key.Binding
 	MacroPlay    key.Binding
 	ZoomIn       key.Binding
 	ZoomOut      key.Binding
 	ResetZoom    key.Binding
+	Refresh      key.Binding
+	ReloadConfig key.Binding
 }
 
 type KeyHints struct {
@@ -56,6 +65,9 @@ type KeyHints struct {
 	Tab          string
 	Backspace    string
 	Preview      string
+	ToggleSizes  string
+	PreviewDown  string
+	PreviewUp    string
 	Stage        string
 	Paste        string
 	NewItem      string
@@ -68,15 +80,21 @@ type KeyHints struct {
 	GitConflicts string
 	Help         string
 	Repeat       string
+	Undo         string
 	Back         string
 	Forward      string
 	Leader       string
 	Palette      string
+	Find         string
+	FinderUp     string
+	FinderDown   string
 	MacroRecord  string
 	MacroPlay    string
 	ZoomIn       string
 	ZoomOut      string
 	ResetZoom    string
+	Refresh      string
+	ReloadConfig string
 }
 
 func DefaultKeyMap() KeyMap {
@@ -100,10 +118,13 @@ func LoadKeyMap(cfg config.KeymapConfig) KeyMap {
 		Esc:          bindingOrDefault(cfg.Esc, []string{"esc"}, "esc", "cancel"),
 		Tab:          bindingOrDefault(cfg.Tab, []string{"tab"}, "tab", "autocomplete"),
 		Backspace:    bindingOrDefault(cfg.Backspace, []string{"backspace"}, "backspace", "delete"),
-		Preview:      bindingOrDefault(cfg.Preview, []string{"v"}, "v", "preview"),
+		Preview:      bindingOrDefault(cfg.Preview, []string{"P"}, "P", "preview"),
+		ToggleSizes:  bindingOrDefault(cfg.ToggleSizes, []string{"f6"}, "f6", "toggle file sizes"),
+		PreviewDown:  bindingOrDefault(cfg.PreviewDown, []string{"ctrl+e"}, "ctrl+e", "scroll preview down"),
+		PreviewUp:    bindingOrDefault(cfg.PreviewUp, []string{"ctrl+y"}, "ctrl+y", "scroll preview up"),
 		Stage:        bindingOrDefault(cfg.Stage, []string{" ", "space"}, "space", "stage"),
 		Paste:        bindingOrDefault(cfg.Paste, []string{"p"}, "p", "paste staged"),
-		NewItem:      bindingOrDefault(cfg.NewItem, []string{"N"}, "N", "new file/folder"),
+		NewItem:      bindingOrDefault(cfg.NewItem, []string{"a", "N"}, "a/N", "new file/folder"),
 		JobQueue:     bindingOrDefault(cfg.JobQueue, []string{"ctrl+j"}, "ctrl+j", "job queue"),
 		ToggleFavs:   bindingOrDefault(cfg.ToggleFavs, []string{"F"}, "F", "favourites"),
 		MarkFav:      bindingOrDefault(cfg.MarkFav, []string{"m"}, "m", "mark fav"),
@@ -113,15 +134,21 @@ func LoadKeyMap(cfg config.KeymapConfig) KeyMap {
 		GitConflicts: bindingOrDefault(cfg.GitConflicts, []string{"C"}, "C", "conflicts"),
 		Help:         bindingOrDefault(cfg.Help, []string{"?"}, "?", "key help"),
 		Repeat:       bindingOrDefault(cfg.Repeat, []string{"."}, ".", "repeat last"),
+		Undo:         bindingOrDefault(cfg.Undo, []string{"u"}, "u", "undo operation"),
 		Back:         bindingOrDefault(cfg.Back, []string{"ctrl+o", "alt+left"}, "ctrl+o", "back"),
 		Forward:      bindingOrDefault(cfg.Forward, []string{"ctrl+i", "alt+right"}, "ctrl+i", "forward"),
 		Leader:       bindingOrDefault(cfg.Leader, []string{","}, ",", "leader"),
 		Palette:      bindingOrDefault(cfg.Palette, []string{"ctrl+p"}, "ctrl+p", "command palette"),
+		Find:         bindingOrDefault(cfg.Find, []string{"f", "ctrl+t"}, "f/ctrl+t", "find paths"),
+		FinderUp:     bindingOrDefault(cfg.FinderUp, []string{"ctrl+p"}, "ctrl+p", "previous finder result"),
+		FinderDown:   bindingOrDefault(cfg.FinderDown, []string{"ctrl+n"}, "ctrl+n", "next finder result"),
 		MacroRecord:  bindingOrDefault(cfg.MacroRecord, []string{"@"}, "@", "record macro"),
 		MacroPlay:    bindingOrDefault(cfg.MacroPlay, []string{"!"}, "!", "play macro"),
 		ZoomIn:       bindingOrDefault(cfg.ZoomIn, []string{"ctrl+=", "+"}, "ctrl+=", "zoom in"),
 		ZoomOut:      bindingOrDefault(cfg.ZoomOut, []string{"ctrl+-", "-"}, "ctrl+-", "zoom out"),
 		ResetZoom:    bindingOrDefault(cfg.ResetZoom, []string{"ctrl+0", "0"}, "ctrl+0", "reset zoom"),
+		Refresh:      bindingOrDefault(cfg.Refresh, []string{"ctrl+r"}, "ctrl+r", "refresh current folder"),
+		ReloadConfig: bindingOrDefault(cfg.ReloadConfig, []string{"f5"}, "f5", "reload config"),
 	}
 }
 
@@ -138,10 +165,13 @@ func LoadKeyHints(cfg config.KeymapConfig) KeyHints {
 		Esc:          hintOrDefault(cfg.Esc, []string{"esc"}, "esc"),
 		Tab:          hintOrDefault(cfg.Tab, []string{"tab"}, "tab"),
 		Backspace:    hintOrDefault(cfg.Backspace, []string{"backspace"}, "backspace"),
-		Preview:      hintOrDefault(cfg.Preview, []string{"v"}, "v"),
+		Preview:      hintOrDefault(cfg.Preview, []string{"P"}, "P"),
+		ToggleSizes:  hintOrDefault(cfg.ToggleSizes, []string{"f6"}, "f6"),
+		PreviewDown:  hintOrDefault(cfg.PreviewDown, []string{"ctrl+e"}, "ctrl+e"),
+		PreviewUp:    hintOrDefault(cfg.PreviewUp, []string{"ctrl+y"}, "ctrl+y"),
 		Stage:        hintOrDefault(cfg.Stage, []string{" ", "space"}, "space"),
 		Paste:        hintOrDefault(cfg.Paste, []string{"p"}, "p"),
-		NewItem:      hintOrDefault(cfg.NewItem, []string{"N"}, "N"),
+		NewItem:      hintOrDefault(cfg.NewItem, []string{"a", "N"}, "a/N"),
 		JobQueue:     hintOrDefault(cfg.JobQueue, []string{"ctrl+j"}, "ctrl+j"),
 		ToggleFavs:   hintOrDefault(cfg.ToggleFavs, []string{"F"}, "F"),
 		MarkFav:      hintOrDefault(cfg.MarkFav, []string{"m"}, "m"),
@@ -151,21 +181,30 @@ func LoadKeyHints(cfg config.KeymapConfig) KeyHints {
 		GitConflicts: hintOrDefault(cfg.GitConflicts, []string{"C"}, "C"),
 		Help:         hintOrDefault(cfg.Help, []string{"?"}, "?"),
 		Repeat:       hintOrDefault(cfg.Repeat, []string{"."}, "."),
+		Undo:         hintOrDefault(cfg.Undo, []string{"u"}, "u"),
 		Back:         hintOrDefault(cfg.Back, []string{"ctrl+o", "alt+left"}, "ctrl+o"),
 		Forward:      hintOrDefault(cfg.Forward, []string{"ctrl+i", "alt+right"}, "ctrl+i"),
 		Leader:       hintOrDefault(cfg.Leader, []string{","}, ","),
 		Palette:      hintOrDefault(cfg.Palette, []string{"ctrl+p"}, "ctrl+p"),
+		Find:         hintOrDefault(cfg.Find, []string{"f", "ctrl+t"}, "f/ctrl+t"),
+		FinderUp:     hintOrDefault(cfg.FinderUp, []string{"ctrl+p"}, "ctrl+p"),
+		FinderDown:   hintOrDefault(cfg.FinderDown, []string{"ctrl+n"}, "ctrl+n"),
 		MacroRecord:  hintOrDefault(cfg.MacroRecord, []string{"@"}, "@"),
 		MacroPlay:    hintOrDefault(cfg.MacroPlay, []string{"!"}, "!"),
 		ZoomIn:       hintOrDefault(cfg.ZoomIn, []string{"ctrl+=", "+"}, "ctrl+="),
 		ZoomOut:      hintOrDefault(cfg.ZoomOut, []string{"ctrl+-", "-"}, "ctrl+-"),
 		ResetZoom:    hintOrDefault(cfg.ResetZoom, []string{"ctrl+0", "0"}, "ctrl+0"),
+		Refresh:      hintOrDefault(cfg.Refresh, []string{"ctrl+r"}, "ctrl+r"),
+		ReloadConfig: hintOrDefault(cfg.ReloadConfig, []string{"f5"}, "f5"),
 	}
 }
 
 func bindingOrDefault(custom []string, defaults []string, helpKey string, helpDesc string) key.Binding {
+	if custom != nil && len(custom) == 0 {
+		return key.NewBinding(key.WithDisabled(), key.WithHelp(helpKey, helpDesc))
+	}
 	keys := custom
-	if len(keys) == 0 {
+	if keys == nil {
 		keys = defaults
 	}
 	return key.NewBinding(
@@ -176,14 +215,32 @@ func bindingOrDefault(custom []string, defaults []string, helpKey string, helpDe
 
 func hintOrDefault(custom []string, defaults []string, fallback string) string {
 	keys := custom
-	if len(keys) == 0 {
+	if keys == nil {
 		keys = defaults
+	}
+	if custom != nil && len(custom) == 0 {
+		return "—"
 	}
 	if len(keys) == 0 {
 		return fallback
 	}
-	if len(keys) == 1 {
-		return keys[0]
+	displayKeys := make([]string, 0, len(keys))
+	seen := make(map[string]bool, len(keys))
+	for _, keyName := range keys {
+		if keyName == " " {
+			keyName = "space"
+		}
+		if keyName == "" || seen[keyName] {
+			continue
+		}
+		seen[keyName] = true
+		displayKeys = append(displayKeys, keyName)
 	}
-	return strings.Join(keys, "/")
+	if len(displayKeys) == 0 {
+		return fallback
+	}
+	if len(displayKeys) == 1 {
+		return displayKeys[0]
+	}
+	return strings.Join(displayKeys, "/")
 }

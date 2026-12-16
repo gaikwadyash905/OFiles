@@ -1,7 +1,9 @@
 package ui
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
@@ -12,9 +14,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/charmbracelet/bubbles/key"
 	tea "github.com/charmbracelet/bubbletea"
@@ -23,17 +28,22 @@ import (
 	"github.com/gaikwadyash905/OFiles/internal/fs"
 	"github.com/gaikwadyash905/OFiles/internal/models"
 	"github.com/gaikwadyash905/OFiles/internal/search"
+	"github.com/gaikwadyash905/OFiles/internal/util"
 )
 
 type HistoryItem struct {
-	Cwd    string
-	Cursor int
+	Cwd      string
+	Cursor   int
+	Selected string
+	Search   string
+	Offset   int
 }
 
 type PasteDoneMsg struct {
 	Err    error
 	Action string
 	Count  int
+	Items  []jobItem
 }
 
 type PreviewErrorMsg struct {
@@ -51,9 +61,41 @@ type PreviewImageMsg struct {
 }
 
 type ShellOutputMsg struct {
-	Command string
-	Output  string
+	Sequence uint64
+	Command  string
+	Output   string
+	Err      error
+}
+
+type externalToolDoneMsg struct {
+	Program string
 	Err     error
+}
+
+type interactiveShellDoneMsg struct {
+	Err error
+}
+
+type externalOpenDoneMsg struct {
+	Program string
+	Err     error
+}
+
+type permissionsChangedMsg struct {
+	Mode    os.FileMode
+	Changes []permissionChangeResult
+}
+
+type permissionChangeResult struct {
+	Path         string
+	PreviousMode os.FileMode
+	Identity     fileIdentity
+	Err          error
+}
+
+type shellCommandTask struct {
+	cancel context.CancelFunc
+	done   <-chan struct{}
 }
 
 type debouncePreviewMsg struct {
@@ -62,6 +104,16 @@ type debouncePreviewMsg struct {
 
 func (a *App) triggerDebouncedPreview() tea.Cmd {
 	a.previewId++
+	if a.previewCtxCancel != nil {
+		a.previewCtxCancel()
+		a.previewCtxCancel = nil
+	}
+	// Invalidate messages from the previous selection immediately, during the
+	// debounce window, so old text or Git diffs cannot flash under the new file.
+	a.previewSeq++
+	a.state.PreviewDiffText = ""
+	a.state.PreviewImageError = ""
+	a.state.PreviewOffset = 0
 	currentId := a.previewId
 	return tea.Tick(time.Millisecond*150, func(_ time.Time) tea.Msg {
 		return debouncePreviewMsg{id: currentId}
@@ -73,52 +125,184 @@ func (a *App) GetChosenPaths() []string {
 	return a.state.ChosenPaths
 }
 
-type App struct {
-	state            models.UIState
-	history          []HistoryItem
-	forwardHistory   []HistoryItem
-	keys             KeyMap
-	hints            KeyHints
-	previewId        int
-	previewSeq       int64
-	previewCtxCancel context.CancelFunc
-	countBuffer      string
-	leaderActive     bool
-	leaderAction     string
-	showKeyHelp      bool
-	localMarks       map[string]models.NavMark
-	globalMarks      map[string]models.NavMark
-	lastCommand      string
-	lastFileAction   func() tea.Cmd
-	lastPasteAction  string
-	confirmCmd       tea.Cmd
-	wasImage         bool
-	configPath       string
-	configWritable   bool
-	fileOps          config.FileOpsConfig
-	extensions       *extensionSurface
-	macroStore       *MacroStore
-	macroPlayQueue   []string
-	uiScale          int
+// Shutdown cancels process-owned work and waits for background file jobs to
+// leave their cleanup paths before the CLI process exits.
+func (a *App) Shutdown() {
+	if a == nil {
+		return
+	}
+	for _, cancel := range []context.CancelFunc{a.previewCtxCancel, a.fzfScanCancel, a.pastePlanCancel, a.overwriteCancel, a.clipboardCancel} {
+		if cancel != nil {
+			cancel()
+		}
+	}
+	shellTasks := make([]shellCommandTask, 0, len(a.shellCommands))
+	for _, task := range a.shellCommands {
+		task.cancel()
+		shellTasks = append(shellTasks, task)
+	}
+	for _, job := range a.state.Jobs {
+		if job != nil && job.Cancel != nil {
+			job.Cancel()
+		}
+	}
+	for _, task := range shellTasks {
+		<-task.done
+	}
+	for _, job := range a.state.Jobs {
+		if job != nil && job.Done != nil {
+			<-job.Done
+		}
+	}
+	if a.undoJournalLock != nil {
+		_ = unlockCheckpointFile(a.undoJournalLock)
+		_ = a.undoJournalLock.Close()
+		a.undoJournalLock = nil
+	}
+	if a.commandHistoryLock != nil {
+		_ = unlockCheckpointFile(a.commandHistoryLock)
+		_ = a.commandHistoryLock.Close()
+		a.commandHistoryLock = nil
+	}
 }
 
+func (a *App) requestQuit() tea.Cmd {
+	active := make([]*models.Job, 0)
+	for _, job := range a.state.Jobs {
+		if job != nil && (job.Status == models.JobStatusRunning || job.Status == models.JobStatusCanceling) {
+			active = append(active, job)
+		}
+	}
+	if len(active) == 0 {
+		return tea.Quit
+	}
+	a.setConfirmation(fmt.Sprintf("Cancel %d active job(s) and quit?", len(active)), models.ConfirmTierLow, "", func() error {
+		for _, job := range active {
+			if job.Cancel != nil {
+				job.Cancel()
+			}
+		}
+		a.confirmCmd = tea.Quit
+		return nil
+	})
+	return nil
+}
+
+type App struct {
+	reloadSequence        uint64
+	allFilesSorted        bool
+	allFilesSortMode      string
+	allFilesReversed      bool
+	allFilesSearchNames   []string
+	pendingNavigation     bool
+	overwriteSequence     uint64
+	overwriteCancel       context.CancelFunc
+	pastePlanSequence     uint64
+	pastePlanCancel       context.CancelFunc
+	state                 models.UIState
+	history               []HistoryItem
+	forwardHistory        []HistoryItem
+	previousDirectory     string
+	keys                  KeyMap
+	hints                 KeyHints
+	previewId             int
+	previewSeq            int64
+	previewCtx            context.Context
+	previewCtxCancel      context.CancelFunc
+	countBuffer           string
+	leaderActive          bool
+	leaderAction          string
+	showKeyHelp           bool
+	localMarks            map[string]models.NavMark
+	globalMarks           map[string]models.NavMark
+	lastCommand           string
+	lastFileAction        func() tea.Cmd
+	lastPasteAction       string
+	confirmCmd            tea.Cmd
+	wasImage              bool
+	configPath            string
+	configWritable        bool
+	fileOps               config.FileOpsConfig
+	commandAliases        map[string]string
+	extensions            *extensionSurface
+	macroStore            *MacroStore
+	macroPlayQueue        []string
+	uiScale               int
+	fzfRoot               string
+	fzfPaths              []string
+	fzfIndex              *search.FuzzyIndex
+	fzfScanSequence       uint64
+	fzfScanCancel         context.CancelFunc
+	retryJobs             map[string][]jobItem
+	shellSequence         uint64
+	shellCommands         map[uint64]shellCommandTask
+	clipboardSequence     uint64
+	clipboardCancel       context.CancelFunc
+	undoHistory           []undoRecord
+	undoSequence          uint64
+	undoPendingID         uint64
+	undoJournalPath       string
+	undoJournalLock       *os.File
+	commandHistoryPath    string
+	commandHistoryLock    *os.File
+	commandHistoryDraft   string
+	commandHistoryPrefix  string
+	configReloadSequence  uint64
+	showIconsAllowed      bool
+	quietModeOverride     bool
+	noNoiseModeOverride   bool
+	minimalChromeOverride bool
+}
+
+const maxCommandHistory = 100
+
 type AppOptions struct {
-	ConfigPath    string
-	UseConfig     bool
-	ShowIcons     bool
-	Deterministic bool
-	QuietMode     bool
-	NoNoiseMode   bool
-	MinimalChrome bool
-	ChooseFile    bool
-	ChooseDir     bool
-	ChooseMulti   bool
+	ConfigPath         string
+	UseConfig          bool
+	ShowIcons          bool
+	Deterministic      bool
+	QuietMode          bool
+	NoNoiseMode        bool
+	MinimalChrome      bool
+	ChooseFile         bool
+	ChooseDir          bool
+	ChooseMulti        bool
+	InitialSelect      string
+	UndoJournalPath    string
+	CommandHistoryPath string
 }
 
 func NewApp(startDir string, opts AppOptions) (*tea.Program, error) {
-	files, err := fs.ListDir(startDir)
+	m, err := newAppModelWithListing(startDir, opts, false)
 	if err != nil {
 		return nil, err
+	}
+	return tea.NewProgram(m, tea.WithOutput(os.Stderr)), nil
+}
+
+func newAppModel(startDir string, opts AppOptions) (*App, error) {
+	return newAppModelWithListing(startDir, opts, true)
+}
+
+func newAppModelWithListing(startDir string, opts AppOptions, loadListing bool) (*App, error) {
+	startDir, err := filepath.Abs(startDir)
+	if err != nil {
+		return nil, err
+	}
+	var files []models.FileInfo
+	if loadListing {
+		files, err = fs.ListDir(startDir)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		info, statErr := os.Stat(startDir)
+		if statErr != nil {
+			return nil, statErr
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("not a directory: %s", startDir)
+		}
 	}
 
 	configPath := opts.ConfigPath
@@ -130,8 +314,14 @@ func NewApp(startDir string, opts AppOptions) (*tea.Program, error) {
 	}
 
 	var cfg *config.Config
+	var configLoadWarning string
 	if opts.UseConfig {
-		cfg = config.LoadOrDefault(configPath)
+		var loadErr error
+		cfg, loadErr = config.LoadOrDefault(configPath)
+		if loadErr != nil {
+			cfg = config.Default()
+			configLoadWarning = "Settings could not be loaded; using defaults: " + loadErr.Error()
+		}
 	} else {
 		cfg = config.Default()
 		configPath = ""
@@ -142,7 +332,8 @@ func NewApp(startDir string, opts AppOptions) (*tea.Program, error) {
 	if opts.Deterministic {
 		opts.ShowIcons = false
 	}
-	showIcons := opts.ShowIcons
+	showIconsAllowed := opts.ShowIcons
+	showIcons := opts.ShowIcons && !cfg.NoIcons
 
 	m := &App{
 		state: models.UIState{
@@ -153,45 +344,124 @@ func NewApp(startDir string, opts AppOptions) (*tea.Program, error) {
 			Mode:            models.ModeNormal,
 			Staged:          make(map[string]bool),
 			ShowPreviewText: cfg.ShowPreviewText,
+			ShowPreview:     cfg.ShowPreview,
+			SortMode:        cfg.SortMode,
+			SortReverse:     cfg.SortReverse,
+			ShowHidden:      cfg.ShowHidden,
+			ShowSizes:       cfg.ShowSizes,
 			ShowIcons:       showIcons,
 			QuietMode:       opts.QuietMode || cfg.QuietMode,
 			NoNoiseMode:     opts.NoNoiseMode || cfg.NoNoiseMode,
 			MinimalChrome:   opts.MinimalChrome || cfg.MinimalChrome,
-			Favourites:      cfg.Favourites,
-			ChooseFile:      opts.ChooseFile,
-			ChooseDir:       opts.ChooseDir,
-			ChooseMulti:     opts.ChooseMulti,
+			LayoutRatios: models.LayoutRatios{
+				Parent: cfg.Layout.Parent, Current: cfg.Layout.Current, Preview: cfg.Layout.Preview,
+			},
+			Favourites:       cfg.Favourites,
+			LoadingDirectory: !loadListing,
+			ChooseFile:       opts.ChooseFile,
+			ChooseDir:        opts.ChooseDir,
+			ChooseMulti:      opts.ChooseMulti,
 		},
-		history:        make([]HistoryItem, 0),
-		forwardHistory: make([]HistoryItem, 0),
-		keys:           LoadKeyMap(cfg.Keymap),
-		hints:          LoadKeyHints(cfg.Keymap),
-		localMarks:     make(map[string]models.NavMark),
-		globalMarks:    make(map[string]models.NavMark),
-		configPath:     configPath,
-		configWritable: opts.UseConfig,
-		fileOps:        cfg.FileOps,
-		extensions:     newExtensionSurface(cfg),
-		macroPlayQueue: make([]string, 0),
+		allFilesSorted:        loadListing,
+		history:               make([]HistoryItem, 0),
+		forwardHistory:        make([]HistoryItem, 0),
+		keys:                  LoadKeyMap(cfg.Keymap),
+		hints:                 LoadKeyHints(cfg.Keymap),
+		localMarks:            make(map[string]models.NavMark),
+		globalMarks:           make(map[string]models.NavMark),
+		configPath:            configPath,
+		configWritable:        opts.UseConfig,
+		showIconsAllowed:      showIconsAllowed,
+		quietModeOverride:     opts.QuietMode,
+		noNoiseModeOverride:   opts.NoNoiseMode,
+		minimalChromeOverride: opts.MinimalChrome,
+		fileOps:               cfg.FileOps,
+		commandAliases:        cloneStringMap(cfg.CommandAliases),
+		extensions:            newExtensionSurface(cfg),
+		macroPlayQueue:        make([]string, 0),
+		retryJobs:             make(map[string][]jobItem),
+		undoHistory:           make([]undoRecord, 0),
+		undoJournalPath:       opts.UndoJournalPath,
+	}
+	if m.undoJournalPath == "" {
+		if userConfigDir, pathErr := os.UserConfigDir(); pathErr == nil {
+			m.undoJournalPath = filepath.Join(userConfigDir, "ofiles", "undo.json")
+		}
+	}
+	if m.undoJournalPath != "" {
+		m.undoJournalLock, err = acquireUndoJournalLease(m.undoJournalPath)
+		if err != nil {
+			m.undoJournalPath = ""
+			m.state.Message = "Persistent undo disabled: " + err.Error()
+			err = nil
+		} else {
+			var sequence uint64
+			m.undoHistory, sequence, err = loadUndoJournal(m.undoJournalPath)
+			m.undoSequence = sequence
+		}
+		if err != nil {
+			m.undoHistory = make([]undoRecord, 0)
+			m.state.Message = "Undo history could not be loaded: " + err.Error()
+		}
+	}
+	if opts.CommandHistoryPath != "" {
+		m.commandHistoryPath = opts.CommandHistoryPath
+	} else if opts.UseConfig {
+		if userConfigDir, pathErr := os.UserConfigDir(); pathErr == nil {
+			m.commandHistoryPath = filepath.Join(userConfigDir, "ofiles", "command-history.json")
+		}
+	}
+	if m.commandHistoryPath != "" {
+		m.commandHistoryLock, err = acquirePersistentFileLease(m.commandHistoryPath, "command history")
+		if err != nil {
+			m.commandHistoryPath = ""
+			m.state.Message = strings.TrimSpace(m.state.Message + " · Command history is session-only: " + err.Error())
+		} else {
+			var saved savedCommandHistory
+			saved, err = loadSavedCommandHistory(m.commandHistoryPath)
+			if err != nil {
+				m.state.CommandHistory = nil
+				m.state.Message = strings.TrimSpace(m.state.Message + " · Command history could not be loaded: " + err.Error())
+			} else {
+				m.state.CommandHistory = saved.Commands
+				m.state.CommandUsageHistory = saved.Usage
+			}
+		}
+	}
+	m.state.HistoryIndex = len(m.state.CommandHistory)
+	initialName := filepath.Base(opts.InitialSelect)
+	if !loadListing {
+		if opts.InitialSelect != "" {
+			m.state.PendingSelect = initialName
+			m.state.ShowHidden = strings.HasPrefix(initialName, ".")
+		}
+	}
+	if opts.InitialSelect != "" {
+		for _, file := range files {
+			if file.Name == initialName && strings.HasPrefix(initialName, ".") {
+				m.state.ShowHidden = true
+				break
+			}
+		}
+	}
+	m.applySearch()
+	if opts.InitialSelect != "" {
+		for i, file := range m.state.Files {
+			if file.Name == initialName {
+				m.state.Cursor = i
+				m.state.Offset = i
+				break
+			}
+		}
 	}
 	m.updateFavouritesFilter()
 
 	// Load and apply UI scale from config
 	m.uiScale = cfg.UIScale
 	ApplyUIScale(m.uiScale)
+	ApplyBorderStyle(cfg.BorderStyle)
 	ApplyThemePack(cfg.ThemePack)
 	ApplyIconPack(cfg.IconPack)
-	if snapshot := fs.GetGitStatusSnapshot(startDir); snapshot.RepoRoot != "" {
-		m.state.IsGitRepo = true
-		m.state.GitStatus = snapshot.Status
-		m.state.GitBranch = snapshot.Branch
-		m.state.GitConflicts = snapshot.Conflicts
-		m.state.GitIgnored = make(map[string]bool, len(snapshot.Ignored))
-		for _, name := range snapshot.Ignored {
-			m.state.GitIgnored[name] = true
-		}
-	}
-
 	// Try to load macro store
 	macroStore, err := LoadMacroStore()
 	if err == nil {
@@ -206,37 +476,203 @@ func NewApp(startDir string, opts AppOptions) (*tea.Program, error) {
 		m.showKeyHelp = true
 		cfg.FirstRunDone = true
 		if m.configWritable && m.configPath != "" {
-			_ = cfg.SaveSettings(m.configPath)
+			if err := config.SaveFirstRunDone(m.configPath); err != nil {
+				m.state.Message = fmt.Sprintf("Could not save first-run settings: %v", err)
+			}
+		}
+	}
+	if configLoadWarning != "" {
+		if m.state.Message == "" {
+			m.state.Message = configLoadWarning
+		} else {
+			m.state.Message = configLoadWarning + " · " + m.state.Message
 		}
 	}
 
-	pOpts := []tea.ProgramOption{tea.WithOutput(os.Stderr)}
-	return tea.NewProgram(m, pOpts...), nil
+	return m, nil
 }
 
 func (a *App) Init() tea.Cmd {
-	return tea.Batch(a.updateCarouselCmd(a.previewSeq), a.triggerDebouncedPreview())
+	cmds := []tea.Cmd{a.updateCarouselCmd(a.previewSeq), a.triggerDebouncedPreview()}
+	if a.state.LoadingDirectory {
+		cmds = append(cmds, a.reloadDir())
+	}
+	return tea.Batch(cmds...)
 }
 
 func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	// Handle error messages
 	if err, ok := msg.(error); ok {
-		a.state.Message = "Error: " + err.Error()
+		if len(a.macroPlayQueue) > 0 {
+			a.macroPlayQueue = nil
+			a.state.Message = "Macro stopped: " + err.Error()
+		} else {
+			a.state.Message = "Error: " + err.Error()
+		}
 		return a, nil
 	}
+	if loaded, ok := msg.(configReloadMsg); ok {
+		if loaded.Sequence != a.configReloadSequence {
+			return a, a.continueMacroPlayback()
+		}
+		if loaded.Err != nil {
+			if loaded.Profile != "" {
+				a.state.Message = fmt.Sprintf("Could not load profile %q: %s", loaded.Profile, loaded.Err)
+			} else if loaded.Theme != "" {
+				a.state.Message = fmt.Sprintf("Could not load theme %q: %s", loaded.Theme, loaded.Err)
+			} else {
+				a.state.Message = "Could not reload config; kept current settings: " + loaded.Err.Error()
+			}
+			if len(a.macroPlayQueue) > 0 {
+				a.macroPlayQueue = nil
+				a.state.Message += " · macro stopped"
+			}
+			a.showConfigReloadError()
+			return a, nil
+		}
+		if loaded.Config == nil {
+			if loaded.Profile != "" {
+				a.state.Message = fmt.Sprintf("Could not load profile %q: empty settings", loaded.Profile)
+			} else if loaded.Theme != "" {
+				a.state.Message = fmt.Sprintf("Could not load theme %q: empty settings", loaded.Theme)
+			} else {
+				a.state.Message = "Could not reload config: empty settings"
+			}
+			if len(a.macroPlayQueue) > 0 {
+				a.macroPlayQueue = nil
+				a.state.Message += " · macro stopped"
+			}
+			return a, nil
+		}
+		if loaded.Theme != "" {
+			// A palette switch must not reset unrelated runtime settings that the
+			// user changed during this session (for example via :set hidden).
+			ApplyThemePack(loaded.Config.ThemePack)
+			a.state.Message = fmt.Sprintf("Applied theme %q for this session · set theme_pack = require(\"themes.%s\") in init.lua to keep it", loaded.Theme, loaded.Theme)
+			return a, a.continueMacroPlayback()
+		}
+		if a.state.Mode == models.ModeShellOutput && a.state.ShellCommand == ":reload-config" {
+			a.state.Mode = models.ModeNormal
+		}
+		a.applyRuntimeConfig(loaded.Config)
+		if loaded.Profile != "" {
+			a.state.Message = fmt.Sprintf("Applied profile %q for this session · set selected_profile in init.lua to keep it", loaded.Profile)
+		} else {
+			a.state.Message = "Reloaded config"
+		}
+		return a, tea.Batch(a.startPreviewUpdate(), a.continueMacroPlayback())
+	}
 
-	// Process macro play queue before any other input processing
-	if len(a.macroPlayQueue) > 0 && a.state.Mode == models.ModeNormal {
-		cmd := a.macroPlayQueue[0]
-		a.macroPlayQueue = a.macroPlayQueue[1:]
-		return a.runCommand(cmd)
+	_, macroStep := msg.(macroPlaybackStepMsg)
+	directoryLoadCompleted := false
+	var completedNavigation *directoryNavigation
+	directoryListingSortedByName := false
+	if loaded, ok := msg.(directoryLoadedMsg); ok {
+		if loaded.Cwd != a.state.Cwd || loaded.Sequence != a.reloadSequence {
+			return a, nil
+		}
+		if loaded.Err != nil {
+			if loaded.Navigation != nil {
+				a.pendingNavigation = false
+				if loaded.Navigation.NormalMode {
+					a.state.Mode = models.ModeNormal
+				}
+			}
+			a.state.LoadingDirectory = false
+			prefix := "Error: "
+			if loaded.Navigation != nil && loaded.Navigation.ErrorPrefix != "" {
+				prefix = loaded.Navigation.ErrorPrefix
+			}
+			a.state.Message = prefix + loaded.Err.Error()
+			if len(a.macroPlayQueue) > 0 {
+				a.macroPlayQueue = nil
+				a.state.Message += " · macro stopped"
+			}
+			return a, nil
+		}
+		if loaded.Navigation != nil && loaded.Navigation.ErrorPrefix != "" && loaded.Navigation.Select != "" {
+			found := false
+			for _, file := range loaded.Files {
+				if file.Name == loaded.Navigation.Select {
+					found = true
+					break
+				}
+			}
+			if !found {
+				a.pendingNavigation = false
+				a.state.LoadingDirectory = false
+				a.state.Message = loaded.Navigation.ErrorPrefix + "path no longer exists"
+				return a, nil
+			}
+		}
+		a.state.LoadingDirectory = false
+		directoryLoadCompleted = true
+		if nav := loaded.Navigation; nav != nil {
+			a.pendingNavigation = false
+			completedNavigation = nav
+			switch nav.HistoryAction {
+			case "back":
+				if len(a.history) > 0 {
+					a.history = a.history[:len(a.history)-1]
+				}
+				a.forwardHistory = append(a.forwardHistory, nav.Source)
+			case "forward":
+				if len(a.forwardHistory) > 0 {
+					a.forwardHistory = a.forwardHistory[:len(a.forwardHistory)-1]
+				}
+				a.history = append(a.history, nav.Source)
+			default:
+				if nav.Target != a.state.Cwd {
+					a.history = append(a.history, nav.Source)
+					a.clearForwardHistory()
+				}
+			}
+			if filepath.Clean(nav.Target) != filepath.Clean(a.state.Cwd) {
+				a.previousDirectory = a.state.Cwd
+			}
+			a.state.Cwd = nav.Target
+			if nav.NormalMode {
+				a.state.Mode = models.ModeNormal
+			}
+			if nav.ShowHidden {
+				a.state.ShowHidden = true
+			}
+			a.state.Search = ""
+			a.state.Cursor = 0
+			a.state.Offset = 0
+			a.state.PendingSelect = "\x00"
+			a.resetGitState()
+			if nav.Restore != nil {
+				a.state.Search = nav.Restore.Search
+				a.state.Cursor = nav.Restore.Cursor
+				a.state.Offset = nav.Restore.Offset
+				if nav.Restore.Selected != "" {
+					a.state.PendingSelect = nav.Restore.Selected
+				}
+			} else if nav.Select != "" {
+				a.state.PendingSelect = nav.Select
+			}
+			if nav.Cursor != nil {
+				a.state.Cursor = *nav.Cursor
+			}
+		}
+		msg = loaded.Files
+		directoryListingSortedByName = true
 	}
 
 	// Handle file list updates
 	if files, ok := msg.([]models.FileInfo); ok {
+		selected := a.captureHistory().Selected
 		a.state.AllFiles = files
+		a.allFilesSorted = directoryListingSortedByName && !a.state.SortReverse && (a.state.SortMode == "" || a.state.SortMode == "name")
+		a.allFilesSortMode = a.state.SortMode
+		a.allFilesReversed = a.state.SortReverse
+		a.allFilesSearchNames = nil
 		// Re-apply search if it exists
 		a.applySearch()
+		if a.state.PendingSelect == "" {
+			a.state.PendingSelect = selected
+		}
 		if a.state.PendingSelect != "" {
 			target := a.state.PendingSelect
 			a.state.PendingSelect = ""
@@ -248,7 +684,6 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
-		a.state.Message = "Directory loaded"
 		// Adjust cursor if needed
 		if a.state.Cursor >= len(a.state.Files) {
 			a.state.Cursor = len(a.state.Files) - 1
@@ -257,11 +692,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.state.Cursor = 0
 		}
 
-		// Calculate dynamic page size
-		pageSize := a.state.Height - 8
-		if pageSize < 1 {
-			pageSize = 10 // Fallback
-		}
+		pageSize := fileListPageSize(a.state)
 
 		// Adjust offset to keep cursor in view
 		if a.state.Cursor < a.state.Offset {
@@ -276,14 +707,369 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if a.state.Offset < 0 {
 			a.state.Offset = 0
 		}
-		return a, a.triggerDebouncedPreview()
+		cmds := []tea.Cmd{a.triggerDebouncedPreview()}
+		if completedNavigation != nil && completedNavigation.EnterName != "" && a.extensions != nil {
+			path := completedNavigation.Target
+			cmds = append(cmds, a.extensions.notify("on-enter-dir", map[string]any{"event": "on-enter-dir", "cwd": path, "path": path, "name": completedNavigation.EnterName}))
+		}
+		if directoryLoadCompleted {
+			cmds = append(cmds, a.continueMacroPlayback())
+		}
+		return a, tea.Batch(cmds...)
+	}
+	if check, ok := msg.(overwriteCheckMsg); ok {
+		if check.Sequence != a.overwriteSequence {
+			return a, nil
+		}
+		if a.overwriteCancel != nil {
+			a.overwriteCancel()
+			a.overwriteCancel = nil
+		}
+		a.state.CheckingOverwrites = false
+		if check.Err != nil {
+			a.state.Message = "Error: cannot verify overwrite targets: " + check.Err.Error()
+			if len(a.macroPlayQueue) > 0 {
+				a.macroPlayQueue = nil
+				a.state.Message += " · macro stopped"
+			}
+			return a, nil
+		}
+		if len(check.Existing) == 0 {
+			return a, check.Start()
+		}
+		prompt := fmt.Sprintf("Overwrite %d existing item(s) for %s?", len(check.Existing), check.Action)
+		a.setConfirmation(prompt, models.ConfirmTierLow, "", func() error {
+			a.confirmCmd = func() tea.Msg {
+				changed, err := overwriteTargetsChanged(check.Items, check.States)
+				return overwriteRecheckMsg{
+					Sequence: check.Sequence,
+					Action:   check.Action,
+					Items:    check.Items,
+					Opts:     check.Opts,
+					Changed:  changed,
+					Err:      err,
+					Start:    check.Start,
+				}
+			}
+			return nil
+		})
+		return a, nil
+	}
+	if check, ok := msg.(overwriteRecheckMsg); ok {
+		if check.Sequence != a.overwriteSequence {
+			return a, nil
+		}
+		if check.Err != nil {
+			a.state.Message = "Error: cannot recheck overwrite targets: " + check.Err.Error()
+			if len(a.macroPlayQueue) > 0 {
+				a.macroPlayQueue = nil
+				a.state.Message += " · macro stopped"
+			}
+			return a, nil
+		}
+		if check.Changed {
+			a.state.Message = "Destination changed; confirm the updated overwrite targets"
+			return a, a.confirmOverwrite(check.Action, check.Items, check.Opts, check.Start)
+		}
+		return a, check.Start()
+	}
+	if plan, ok := msg.(pastePlanMsg); ok {
+		if plan.Sequence != a.pastePlanSequence {
+			return a, nil
+		}
+		if a.pastePlanCancel != nil {
+			a.pastePlanCancel()
+			a.pastePlanCancel = nil
+		}
+		a.state.PlanningPaste = false
+		if plan.Err != nil {
+			a.state.Message = "Cannot plan paste: " + plan.Err.Error()
+			if len(a.macroPlayQueue) > 0 {
+				a.macroPlayQueue = nil
+				a.state.Message += " · macro stopped"
+			}
+			return a, nil
+		}
+		if len(plan.Items) == 0 {
+			a.state.Message = "Nothing to paste"
+			return a, a.continueMacroPlayback()
+		}
+		if plan.Renamed > 0 {
+			a.state.Message = fmt.Sprintf("Renamed %d paste target(s) to avoid collisions", plan.Renamed)
+		}
+		return a, a.startPasteItems(plan.Action, plan.Cwd, plan.Items, plan.Opts)
+	}
+	if plan, ok := msg.(fileOpPlanMsg); ok {
+		if a.state.PendingFileOpPlans > 0 {
+			a.state.PendingFileOpPlans--
+		}
+		if plan.Err != nil {
+			a.state.Message = "Error: cannot resolve file operation: " + plan.Err.Error()
+			if len(a.macroPlayQueue) > 0 {
+				a.macroPlayQueue = nil
+				a.state.Message += " · macro stopped"
+			}
+			return a, nil
+		}
+		return a, a.startCommandFileOp(plan.Action, plan.Cwd, plan.Source, plan.Target, plan.Opts)
+	}
+	if mutation, ok := msg.(fileMutationMsg); ok {
+		if mutation.UndoRecordID != 0 && a.undoPendingID == mutation.UndoRecordID {
+			a.undoPendingID = 0
+		}
+		if mutation.Err != nil {
+			a.state.Message = "Failed: " + mutation.Err.Error()
+			if mutation.UndoRecordReplacement != nil {
+				a.replaceUndoRecord(*mutation.UndoRecordReplacement)
+				a.state.Message += "; earlier replacement(s) were restored, remaining undo is saved"
+			}
+			if len(a.macroPlayQueue) > 0 {
+				a.macroPlayQueue = nil
+				a.state.Message += " · macro stopped"
+			}
+			if mutation.RestoreRenameInput != "" && mutation.Cwd == a.state.Cwd {
+				a.state.Mode = models.ModeRename
+				a.state.RenameInput = mutation.RestoreRenameInput
+				a.state.PendingSelect = ""
+			}
+			if mutation.PartialSuccess {
+				for _, record := range mutation.UndoRecords {
+					a.appendUndo(record)
+				}
+				partialMessage := mutation.PartialSuccessMessage
+				if partialMessage == "" {
+					partialMessage = "some items moved"
+				}
+				a.state.Message += " · " + partialMessage
+				if len(mutation.UndoRecords) > 0 {
+					a.state.Message += "; undo available"
+				}
+				if mutation.UndoRecordWarning != "" {
+					a.state.Message += "; undo unavailable: " + mutation.UndoRecordWarning
+				}
+				for staged := range a.state.Staged {
+					if pathWithinAny(staged, mutation.DropStaged) {
+						delete(a.state.Staged, staged)
+					}
+				}
+				if err := a.updateFavoritePaths(nil, mutation.DropStaged); err != nil {
+					a.state.Message += "; favourites not saved: " + err.Error()
+				}
+			}
+		} else {
+			a.state.Message = mutation.Action
+			if len(mutation.UndoRecords) > 0 {
+				for _, record := range mutation.UndoRecords {
+					a.appendUndo(record)
+				}
+				a.state.Message += " · u/:undo"
+			}
+			if mutation.UndoRecordWarning != "" {
+				a.state.Message += " · undo unavailable: " + mutation.UndoRecordWarning
+			}
+			if mutation.UndoRecordID != 0 {
+				a.removeUndo(mutation.UndoRecordID)
+			}
+			if mutation.ForgetUndoTrashPath != "" {
+				a.forgetRestoredTrashPath(mutation.ForgetUndoTrashPath)
+			}
+			if mutation.StagedFrom != "" && a.state.Staged[mutation.StagedFrom] {
+				delete(a.state.Staged, mutation.StagedFrom)
+				if mutation.StagedTo != "" {
+					a.state.Staged[mutation.StagedTo] = true
+				}
+			}
+			for staged := range a.state.Staged {
+				if pathWithinAny(staged, mutation.DropStaged) {
+					delete(a.state.Staged, staged)
+				}
+			}
+			var moved []MovedPath
+			if mutation.StagedFrom != "" && mutation.StagedTo != "" {
+				moved = append(moved, MovedPath{Source: mutation.StagedFrom, Destination: mutation.StagedTo})
+			}
+			moved = append(moved, mutation.MovedPaths...)
+			for _, path := range mutation.MovedPaths {
+				if a.state.Staged[path.Source] {
+					delete(a.state.Staged, path.Source)
+					a.state.Staged[path.Destination] = true
+				}
+			}
+			if err := a.updateFavoritePaths(moved, mutation.DropStaged); err != nil {
+				a.state.Message += "; favourites not saved: " + err.Error()
+			}
+			for _, path := range mutation.RestoreStaged {
+				a.state.Staged[path] = true
+			}
+			if len(mutation.RestoreFavourites) > 0 {
+				for _, favorite := range mutation.RestoreFavourites {
+					if indexOfString(a.state.Favourites, favorite) < 0 {
+						a.state.Favourites = append(a.state.Favourites, favorite)
+					}
+				}
+				a.updateFavouritesFilter()
+				if a.configWritable {
+					if err := a.saveFavourites(); err != nil {
+						a.state.Message += "; favourites not saved: " + err.Error()
+					}
+				}
+			}
+		}
+		if mutation.Cwd == a.state.Cwd {
+			return a, a.reloadDir()
+		}
+		return a, nil
+	}
+
+	// Only explicit playback steps advance the queue. Async results, timers,
+	// resize events, and user input cannot accidentally consume a macro command.
+	if len(a.macroPlayQueue) > 0 && a.state.Mode == models.ModeNormal && macroStep {
+		cmd := a.macroPlayQueue[0]
+		a.macroPlayQueue = a.macroPlayQueue[1:]
+		model, next := a.runCommand(cmd)
+		if next == nil && a.state.Mode == models.ModeNormal {
+			return model, a.continueMacroPlayback()
+		}
+		return model, next
 	}
 
 	switch msg := msg.(type) {
-	case GitStatusMsg:
-		if msg.Token != a.previewSeq {
+	case clipboardCopyMsg:
+		if msg.Sequence != a.clipboardSequence {
 			return a, nil
 		}
+		if a.clipboardCancel != nil {
+			a.clipboardCancel()
+			a.clipboardCancel = nil
+		}
+		if msg.Kind == "terminal diagnostics" && msg.Err != nil {
+			a.state.ShellCommand = ":copy-diagnostics"
+			a.state.ShellOutput = "Clipboard unavailable: " + safeTerminalText(msg.Err.Error()) + "\n\n" + msg.Text
+			a.state.ShellOutputOffset = 0
+			a.state.Mode = models.ModeShellOutput
+			return a, nil
+		}
+		a.state.Message = clipboardFeedback(msg)
+		return a, nil
+	case commandCompletionMsg:
+		if a.state.Mode == models.ModeCommand && a.state.Command == msg.Original && a.state.Cwd == msg.Cwd {
+			a.state.Command = msg.Completed
+			if msg.Feedback != "" {
+				a.state.Message = msg.Feedback
+			}
+		}
+		return a, nil
+	case finderScanMsg:
+		if msg.sequence != a.fzfScanSequence || a.state.Mode != models.ModeFZF || !a.state.FzfRecursive {
+			return a, nil
+		}
+		a.fzfScanCancel = nil
+		a.state.FzfLoading = false
+		if msg.err != nil {
+			a.state.Message = "Find: " + msg.err.Error()
+			return a, nil
+		}
+		a.fzfPaths = msg.paths
+		a.fzfIndex = msg.index
+		a.fzfRoot = msg.root
+		if a.state.FzfProject && !msg.project {
+			a.state.Message = "No Git worktree; searching the current tree"
+		}
+		a.state.FzfProject = msg.project
+		a.state.FzfTruncated = msg.truncated
+		a.updateFzf()
+		return a, nil
+	case folderFzfIndexMsg:
+		if msg.sequence != a.fzfScanSequence || a.state.Mode != models.ModeFZF || a.state.FzfRecursive || a.state.Cwd != msg.cwd {
+			return a, nil
+		}
+		a.state.FzfLoading = false
+		a.fzfIndex = msg.index
+		a.updateFzf()
+		return a, nil
+	case GitRootLookupMsg:
+		if msg.Cwd != a.state.Cwd {
+			return a, a.continueMacroPlayback()
+		}
+		if msg.Err != nil {
+			a.state.Message = "Git root: " + msg.Err.Error()
+			if len(a.macroPlayQueue) > 0 {
+				a.macroPlayQueue = nil
+				a.state.Message += " · macro stopped"
+			}
+			return a, nil
+		}
+		if msg.Root == "" {
+			a.state.Message = "Not in a Git worktree"
+			if len(a.macroPlayQueue) > 0 {
+				a.macroPlayQueue = nil
+				a.state.Message += " · macro stopped"
+			}
+			return a, nil
+		}
+		return a.changeDirTo(msg.Root)
+	case GitBranchesMsg:
+		if msg.Cwd != a.state.Cwd {
+			return a, a.continueMacroPlayback()
+		}
+		if msg.Err != nil {
+			a.state.Message = "Git branches: " + msg.Err.Error()
+			if len(a.macroPlayQueue) > 0 {
+				a.macroPlayQueue = nil
+				a.state.Message += " · macro stopped"
+			}
+		} else if len(msg.Branches) == 0 {
+			a.state.Message = "No branches found"
+		} else {
+			a.state.Message = "Branches: " + strings.Join(msg.Branches, ", ")
+		}
+		return a, a.continueMacroPlayback()
+	case GitChangesMsg:
+		if msg.Cwd != a.state.Cwd {
+			return a, nil
+		}
+		if msg.Err != nil {
+			a.state.Message = "Git status failed: " + msg.Err.Error()
+			return a, nil
+		}
+		if msg.RepoRoot == "" {
+			a.state.Message = "Not inside a Git worktree"
+			a.state.GitRepoRoot = ""
+			a.state.GitChanges = nil
+			return a, nil
+		}
+		a.state.GitRepoRoot = msg.RepoRoot
+		a.state.GitChanges = msg.Changes
+		a.state.GitChangeCursor = 0
+		if len(msg.Changes) == 0 {
+			a.state.Mode = models.ModeNormal
+			a.state.GitChanges = nil
+			a.state.Message = "Working tree clean"
+			return a, nil
+		}
+		a.state.Mode = models.ModeGitChanges
+		a.state.Message = fmt.Sprintf("Git changes: %d files", len(msg.Changes))
+		return a, nil
+	case GitBranchChangedMsg:
+		if msg.Err != nil {
+			a.state.Message = "Git branch operation failed: " + msg.Err.Error()
+			if len(a.macroPlayQueue) > 0 {
+				a.macroPlayQueue = nil
+				a.state.Message += " · macro stopped"
+			}
+			return a, nil
+		}
+		a.state.Message = msg.Action
+		if msg.Cwd == a.state.Cwd {
+			return a, a.reloadDir()
+		}
+		return a, a.continueMacroPlayback()
+	case GitStatusMsg:
+		if msg.Token != a.previewSeq {
+			return a, a.continueMacroPlayback()
+		}
+		a.state.IsGitRepo = msg.RepoRoot != ""
+		a.state.GitRepoRoot = msg.RepoRoot
 		a.state.GitStatus = msg.Status
 		a.state.GitBranch = msg.Branch
 		a.state.GitConflicts = msg.Conflicts
@@ -294,23 +1080,28 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.Diff != "" {
 			a.state.PreviewDiffText = msg.Diff
 			a.state.PreviewImageError = ""
+			a.state.PreviewOffset = 0
 		}
 		if !msg.Complete {
 			return a, tea.Tick(180*time.Millisecond, func(time.Time) tea.Msg {
 				return GitStatusRefreshMsg{Token: msg.Token}
 			})
 		}
-		return a, nil
+		return a, a.continueMacroPlayback()
 
 	case GitStatusRefreshMsg:
 		if msg.Token != a.previewSeq {
-			return a, nil
+			return a, a.continueMacroPlayback()
 		}
 		name := ""
 		if len(a.state.Files) > 0 && a.state.Cursor < len(a.state.Files) {
 			name = a.state.Files[a.state.Cursor].Name
 		}
-		return a, fetchGitStatusCmd(a.state.Cwd, name, a.state.GitStatus, msg.Token)
+		ctx := a.previewCtx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		return a, fetchGitStatusCmd(ctx, a.state.Cwd, name, a.state.GitStatus, msg.Token)
 	case ClearPreviewMsg:
 		// do nothing, it just ensures the clear command finished
 		return a, nil
@@ -343,31 +1134,268 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					j.SpeedBytesPerSec = inner.SpeedBytesPerSec
 					j.ETASeconds = inner.ETASeconds
 					if inner.Warning != "" {
-						j.Warnings = append(j.Warnings, inner.Warning)
+						appendJobWarning(j, inner.Warning)
 					}
 					if inner.CrossDeviceFallback {
-						j.Warnings = append(j.Warnings, "cross-device fallback used")
+						appendJobWarning(j, "cross-device fallback used")
 					}
 				}
 			}
 			return a, waitForJob(msg.Sub)
 		case JobDoneMsg:
+			macroStopped := inner.Err != nil && len(a.macroPlayQueue) > 0
+			if macroStopped {
+				a.macroPlayQueue = nil
+			}
+			var stagedSources []string
+			var originalStagedPaths []string
+			var originalFavourites []string
+			if a.retryJobs == nil {
+				a.retryJobs = make(map[string][]jobItem)
+			}
+			if len(inner.Incomplete) > 0 {
+				a.retryJobs[inner.JobID] = append([]jobItem(nil), inner.Incomplete...)
+			} else {
+				delete(a.retryJobs, inner.JobID)
+			}
+			dryRun := false
 			for _, j := range a.state.Jobs {
 				if j.ID == inner.JobID {
+					dryRun = j.DryRun
+					stagedSources = append(stagedSources, j.StagedSources...)
+					originalStagedPaths = append(originalStagedPaths, j.OriginalStagedPaths...)
+					originalFavourites = append(originalFavourites, j.OriginalFavourites...)
+					for _, warning := range inner.Warnings {
+						appendJobWarning(j, warning)
+					}
+					if inner.Skipped > 0 {
+						appendJobWarning(j, fmt.Sprintf("%d item(s) skipped", inner.Skipped))
+					}
+					if inner.Fallbacks > 0 {
+						appendJobWarning(j, fmt.Sprintf("%d cross-device fallback(s)", inner.Fallbacks))
+					}
+					j.Retryable = len(inner.Incomplete)
+					j.Cancel = nil
+					j.Completed = inner.Progress.Completed
+					j.BytesProcessed = inner.Progress.BytesProcessed
+					j.TotalBytes = inner.Progress.TotalBytes
+					j.SpeedBytesPerSec = inner.Progress.SpeedBytesPerSec
+					j.ETASeconds = 0
+					j.CurrentFile = ""
 					j.Status = models.JobStatusCompleted
-					if inner.Err != nil {
+					if errors.Is(inner.Err, context.Canceled) {
+						j.Status = models.JobStatusCanceled
+						j.Error = ""
+					} else if inner.Err != nil {
 						j.Status = models.JobStatusFailed
 						j.Error = inner.Err.Error()
 					}
 				}
 			}
-			if inner.Err != nil {
-				a.state.Message = "Job failed: " + inner.Err.Error()
+			for _, source := range inner.AppliedSources {
+				if slices.Contains(stagedSources, source) {
+					delete(a.state.Staged, source)
+				}
+			}
+			for _, source := range stagedSources {
+				if !slices.Contains(inner.AppliedSources, source) {
+					a.state.Staged[source] = true
+				}
+			}
+			if errors.Is(inner.Err, context.Canceled) {
+				a.state.Message = fmt.Sprintf("Job canceled · %d item(s) available to retry", len(inner.Incomplete))
+			} else if inner.Err != nil {
+				a.state.Message = fmt.Sprintf("Job failed · %d item(s) available to retry: %v", len(inner.Incomplete), inner.Err)
 			} else {
-				a.state.Message = "Job completed"
+				if dryRun {
+					a.state.Message = "Dry run completed; no files changed"
+				} else {
+					a.state.Message = "Job completed"
+				}
+				if inner.Skipped > 0 {
+					a.state.Message = fmt.Sprintf("Job completed · %d item(s) skipped", inner.Skipped)
+				}
+			}
+			if len(inner.Warnings) > 0 {
+				a.state.Message += fmt.Sprintf(" · %d warning(s)", len(inner.Warnings))
+			}
+			if macroStopped {
+				a.state.Message += " · macro stopped"
+			}
+			if err := a.updateFavoritePaths(inner.MovedPaths, nil); err != nil {
+				a.state.Message += "; favourites not saved: " + err.Error()
+			}
+			if len(inner.UndoMoves) > 0 && len(inner.UndoMoves) == len(inner.UndoSources) {
+				var sameFilesystemMoves []MovedPath
+				var sameFilesystemSources []os.FileInfo
+				var crossDeviceMoves []MovedPath
+				var crossDeviceSources []os.FileInfo
+				var overwrittenMoves []MovedPath
+				var overwrittenSources []os.FileInfo
+				var overwrittenEntries []*fs.TrashEntry
+				var overwrittenBackupInfos []os.FileInfo
+				var overwrittenBackupIDs []fileIdentity
+				for index, move := range inner.UndoMoves {
+					kind := "rename"
+					if index < len(inner.UndoKinds) {
+						kind = inner.UndoKinds[index]
+					}
+					if kind == "move" {
+						crossDeviceMoves = append(crossDeviceMoves, move)
+						crossDeviceSources = append(crossDeviceSources, inner.UndoSources[index])
+					} else if kind == "overwrite-move" {
+						overwrittenMoves = append(overwrittenMoves, move)
+						overwrittenSources = append(overwrittenSources, inner.UndoSources[index])
+						var backup *fs.TrashEntry
+						if index < len(inner.UndoBackups) {
+							backup = inner.UndoBackups[index]
+						}
+						overwrittenEntries = append(overwrittenEntries, backup)
+						var backupInfo os.FileInfo
+						if index < len(inner.UndoBackupInfos) {
+							backupInfo = inner.UndoBackupInfos[index]
+						}
+						overwrittenBackupInfos = append(overwrittenBackupInfos, backupInfo)
+						var backupID fileIdentity
+						if index < len(inner.UndoBackupIDs) {
+							backupID = inner.UndoBackupIDs[index]
+						}
+						overwrittenBackupIDs = append(overwrittenBackupIDs, backupID)
+					} else {
+						sameFilesystemMoves = append(sameFilesystemMoves, move)
+						sameFilesystemSources = append(sameFilesystemSources, inner.UndoSources[index])
+					}
+				}
+				if len(sameFilesystemMoves) > 0 {
+					restoreStaged := stagedPathsForMoves(stagedSources, sameFilesystemMoves)
+					a.undoSequence++
+					a.appendUndo(undoRecord{
+						ID: a.undoSequence, Action: "move", Kind: "rename", Moves: sameFilesystemMoves,
+						Sources: sameFilesystemSources, RestoreStaged: restoreStaged,
+					})
+				}
+				for index, move := range crossDeviceMoves {
+					a.undoSequence++
+					a.appendUndo(undoRecord{
+						ID: a.undoSequence, Action: "cross-device move", Kind: "move", Moves: []MovedPath{move},
+						Sources: []os.FileInfo{crossDeviceSources[index]}, RestoreStaged: stagedPathsForMoves(stagedSources, []MovedPath{move}),
+					})
+				}
+				for index, move := range overwrittenMoves {
+					a.undoSequence++
+					restoreStaged := stagedPathsForMoves(stagedSources, []MovedPath{move})
+					if slices.Contains(originalStagedPaths, move.Destination) && !slices.Contains(restoreStaged, move.Destination) {
+						restoreStaged = append(restoreStaged, move.Destination)
+					}
+					var restoreFavourites []string
+					if slices.Contains(originalFavourites, move.Destination) {
+						restoreFavourites = []string{move.Destination}
+					}
+					a.appendUndo(undoRecord{
+						ID: a.undoSequence, Action: "overwritten move", Kind: "overwrite-move",
+						Moves: []MovedPath{move}, Sources: []os.FileInfo{overwrittenSources[index]},
+						TrashEntry: overwrittenEntries[index], BackupSource: overwrittenBackupInfos[index], BackupIdentity: overwrittenBackupIDs[index],
+						RestoreStaged: restoreStaged, RestoreFavourites: restoreFavourites,
+					})
+				}
+				a.state.Message += fmt.Sprintf(" · u/:undo (%d move(s))", len(inner.UndoMoves))
+				if len(inner.UndoMoves) < len(inner.MovedPaths) {
+					a.state.Message += fmt.Sprintf(" · undo covers %d of %d moves", len(inner.UndoMoves), len(inner.MovedPaths))
+				}
+			}
+			if len(inner.UndoCopies) > 0 && len(inner.UndoCopies) == len(inner.UndoCopySources) {
+				var regularCopies []MovedPath
+				var regularCopySources []os.FileInfo
+				var regularRestoreStaged []string
+				var regularRestoreFavourites []string
+				var overwrittenCopies []MovedPath
+				var overwrittenCopySources []os.FileInfo
+				var overwrittenCopyEntries []*fs.TrashEntry
+				var overwrittenCopyInfos []os.FileInfo
+				var overwrittenCopyIDs []fileIdentity
+				var overwrittenRestoreStaged []string
+				var overwrittenRestoreFavourites []string
+				for index, copied := range inner.UndoCopies {
+					if index < len(inner.UndoCopyBackups) && inner.UndoCopyBackups[index] != nil {
+						overwrittenCopies = append(overwrittenCopies, copied)
+						overwrittenCopySources = append(overwrittenCopySources, inner.UndoCopySources[index])
+						overwrittenCopyEntries = append(overwrittenCopyEntries, inner.UndoCopyBackups[index])
+						var backupInfo os.FileInfo
+						if index < len(inner.UndoCopyBackupInfos) {
+							backupInfo = inner.UndoCopyBackupInfos[index]
+						}
+						overwrittenCopyInfos = append(overwrittenCopyInfos, backupInfo)
+						var backupID fileIdentity
+						if index < len(inner.UndoCopyBackupIDs) {
+							backupID = inner.UndoCopyBackupIDs[index]
+						}
+						overwrittenCopyIDs = append(overwrittenCopyIDs, backupID)
+						for _, path := range stagedPathsForMoves(stagedSources, []MovedPath{copied}) {
+							if !slices.Contains(overwrittenRestoreStaged, path) {
+								overwrittenRestoreStaged = append(overwrittenRestoreStaged, path)
+							}
+						}
+						if slices.Contains(originalStagedPaths, copied.Destination) && !slices.Contains(overwrittenRestoreStaged, copied.Destination) {
+							overwrittenRestoreStaged = append(overwrittenRestoreStaged, copied.Destination)
+						}
+						if slices.Contains(originalFavourites, copied.Destination) && !slices.Contains(overwrittenRestoreFavourites, copied.Destination) {
+							overwrittenRestoreFavourites = append(overwrittenRestoreFavourites, copied.Destination)
+						}
+						continue
+					}
+					regularCopies = append(regularCopies, copied)
+					regularCopySources = append(regularCopySources, inner.UndoCopySources[index])
+					for _, path := range stagedPathsForMoves(stagedSources, []MovedPath{copied}) {
+						if !slices.Contains(regularRestoreStaged, path) {
+							regularRestoreStaged = append(regularRestoreStaged, path)
+						}
+					}
+					if slices.Contains(originalStagedPaths, copied.Destination) && !slices.Contains(regularRestoreStaged, copied.Destination) {
+						regularRestoreStaged = append(regularRestoreStaged, copied.Destination)
+					}
+					if slices.Contains(originalFavourites, copied.Destination) && !slices.Contains(regularRestoreFavourites, copied.Destination) {
+						regularRestoreFavourites = append(regularRestoreFavourites, copied.Destination)
+					}
+				}
+				if len(overwrittenCopies) > 0 {
+					a.undoSequence++
+					record := undoRecord{
+						ID: a.undoSequence, Action: "overwritten copy", Kind: "overwrite-copy",
+						Moves: overwrittenCopies, Sources: overwrittenCopySources,
+						RestoreStaged: overwrittenRestoreStaged, RestoreFavourites: overwrittenRestoreFavourites,
+					}
+					if len(overwrittenCopies) == 1 {
+						record.TrashEntry = overwrittenCopyEntries[0]
+						record.BackupSource = overwrittenCopyInfos[0]
+						record.BackupIdentity = overwrittenCopyIDs[0]
+					} else {
+						record.Action = "copy replacements"
+						record.Kind = "overwrite-copy-batch"
+						record.TrashEntries = overwrittenCopyEntries
+						record.BackupSources = overwrittenCopyInfos
+						record.BackupIdentities = overwrittenCopyIDs
+					}
+					a.appendUndo(record)
+				}
+				if len(regularCopies) > 0 {
+					a.undoSequence++
+					a.appendUndo(undoRecord{
+						ID: a.undoSequence, Action: "copy", Kind: "copy", Moves: regularCopies, Sources: regularCopySources,
+						RestoreStaged: regularRestoreStaged, RestoreFavourites: regularRestoreFavourites,
+					})
+				}
+				a.state.Message += fmt.Sprintf(" · u/:undo (%d copied item(s) to Trash)", len(inner.UndoCopies))
 			}
 			if a.extensions != nil {
-				payload := map[string]any{"event": "after-job", "job_id": inner.JobID}
+				payload := map[string]any{
+					"event":                       "after-job",
+					"job_id":                      inner.JobID,
+					"completed":                   inner.Progress.Completed,
+					"total":                       inner.Progress.Total,
+					"failed_items":                inner.Failures,
+					"skipped_items":               inner.Skipped,
+					"cross_device_fallback_count": inner.Fallbacks,
+				}
 				if inner.Err != nil {
 					payload["error"] = inner.Err.Error()
 				}
@@ -378,26 +1406,44 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case ExtensionHookResultMsg:
 		if !msg.Allowed {
+			if msg.RetryOf != "" {
+				a.restoreRetryItems(msg.RetryOf, msg.Items)
+			}
 			if strings.TrimSpace(msg.Message) != "" {
 				a.state.Message = msg.Message
 			} else {
 				a.state.Message = "Operation blocked by extension hook"
+			}
+			if len(a.macroPlayQueue) > 0 {
+				a.macroPlayQueue = nil
+				a.state.Message += " · macro stopped"
 			}
 			return a, nil
 		}
 		if msg.Action == "copy" || msg.Action == "move" {
 			job, cmd := startJobWithTargets(msg.Action, msg.Items, msg.Opts)
 			if job == nil || cmd == nil {
+				if msg.RetryOf != "" {
+					a.restoreRetryItems(msg.RetryOf, msg.Items)
+				}
 				a.state.Message = "Nothing to paste"
 				return a, nil
 			}
+			if msg.Opts.FromPaste || msg.Action == "move" {
+				job.StagedSources = stagedSourcesForJob(a, msg.Items)
+			}
+			captureJobPathState(job, a)
 			a.state.Jobs = append(a.state.Jobs, job)
 			if msg.Opts.DryRun {
 				a.state.Message = "Started dry-run " + msg.Action
 			} else {
 				a.state.Message = fmt.Sprintf("Started background %s on %d items", msg.Action, len(msg.Items))
 			}
-			a.state.Staged = make(map[string]bool)
+			if msg.Opts.FromPaste {
+				for _, item := range msg.Items {
+					delete(a.state.Staged, item.src)
+				}
+			}
 			if strings.TrimSpace(msg.Message) != "" {
 				a.state.Message = msg.Message
 			}
@@ -406,7 +1452,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if strings.TrimSpace(msg.Message) != "" {
 			a.state.Message = msg.Message
 		}
-		return a, nil
+		return a, a.continueMacroPlayback()
 
 	case JobCheckMsg:
 		// Continue polling for job messages
@@ -415,11 +1461,18 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case PasteDoneMsg:
 		if msg.Err != nil {
 			a.state.Message = fmt.Sprintf("Failed %s: %v", msg.Action, msg.Err)
+			if len(a.macroPlayQueue) > 0 {
+				a.macroPlayQueue = nil
+				a.state.Message += " · macro stopped"
+			}
 		} else {
 			a.state.Message = fmt.Sprintf("Done: %s %d files", msg.Action, msg.Count)
 		}
-		// Clear staged items after attempt to avoid double paste accidents
-		a.state.Staged = make(map[string]bool)
+		// Clear only sources included in this operation. The user may have
+		// staged additional files while the background job was running.
+		for _, item := range msg.Items {
+			delete(a.state.Staged, item.src)
+		}
 		return a, a.reloadDir()
 
 	case PreviewErrorMsg:
@@ -430,12 +1483,19 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.state.PreviewImageError = ""
 		return a, nil
 
+	case TextPreviewMsg:
+		if msg.Token == a.previewSeq && a.state.PreviewDiffText == "" {
+			a.state.PreviewDiffText = msg.Text
+		}
+		return a, nil
+
 	case PreviewDiffMsg:
 		if msg.Token != a.previewSeq {
 			return a, nil
 		}
 		a.state.PreviewDiffText = msg.Diff
 		a.state.PreviewImageError = ""
+		a.state.PreviewOffset = 0
 		return a, nil
 
 	case PreviewImageMsg:
@@ -445,9 +1505,17 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.wasImage = true
 		a.state.PreviewImageError = ""
 		a.state.PreviewDiffText = ""
+		a.state.PreviewOffset = 0
 		return a, nil
 
 	case ShellOutputMsg:
+		if task, exists := a.shellCommands[msg.Sequence]; exists {
+			task.cancel()
+			delete(a.shellCommands, msg.Sequence)
+		}
+		if msg.Sequence != a.shellSequence {
+			return a, nil
+		}
 		output := msg.Output
 		if msg.Err != nil {
 			errText := msg.Err.Error()
@@ -459,54 +1527,247 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		a.state.ShellCommand = msg.Command
 		a.state.ShellOutput = output
+		a.state.ShellOutputOffset = 0
 		a.state.Mode = models.ModeShellOutput
+		return a, a.reloadDir()
+	case externalToolDoneMsg:
+		if msg.Err != nil {
+			a.state.Message = "Error: " + msg.Program + ": " + msg.Err.Error()
+		} else {
+			a.state.Message = "Returned from " + msg.Program
+		}
+		return a, a.reloadDir()
+	case interactiveShellDoneMsg:
+		if msg.Err != nil {
+			a.state.Message = "Shell exited: " + msg.Err.Error()
+		} else {
+			a.state.Message = "Returned from shell"
+		}
+		return a, a.reloadDir()
+	case externalOpenDoneMsg:
+		if msg.Err != nil {
+			a.state.Message = "Error: " + msg.Err.Error()
+		} else {
+			a.state.Message = "Opened with " + msg.Program
+		}
+		return a, nil
+	case permissionsChangedMsg:
+		successes, undoable, undoUnavailable := 0, 0, 0
+		var firstFailure *permissionChangeResult
+		for _, change := range msg.Changes {
+			if change.Err != nil {
+				if firstFailure == nil {
+					firstFailure = &change
+				}
+				continue
+			}
+			successes++
+			if !change.Identity.Strong {
+				undoUnavailable++
+			} else {
+				undoable++
+			}
+		}
+		if successes == 0 {
+			if firstFailure != nil {
+				a.state.Message = fmt.Sprintf("Cannot change permissions for %s: %v", filepath.Base(firstFailure.Path), firstFailure.Err)
+			} else {
+				a.state.Message = "No paths to change"
+			}
+			return a, nil
+		}
+		if successes == 1 {
+			for _, change := range msg.Changes {
+				if change.Err == nil {
+					a.state.Message = permissionsChangeFeedback(change.Path, msg.Mode, runtime.GOOS)
+					break
+				}
+			}
+		} else {
+			a.state.Message = fmt.Sprintf("Changed permissions on %d items", successes)
+		}
+		for _, change := range msg.Changes {
+			if change.Err != nil || !change.Identity.Strong {
+				continue
+			}
+			a.appendUndo(undoRecord{
+				ID: a.undoSequence + 1, Action: "change permissions", Kind: "chmod", Path: change.Path,
+				PreviousMode: change.PreviousMode, AppliedMode: permissionMode(msg.Mode),
+				Identities: []fileIdentity{change.Identity},
+			})
+		}
+		if undoable > 0 {
+			if undoable == 1 {
+				a.state.Message += " · u/:undo"
+			} else {
+				a.state.Message += fmt.Sprintf(" · %d undo steps with u/:undo", undoable)
+			}
+		}
+		if undoUnavailable > 0 {
+			a.state.Message += fmt.Sprintf(" · undo unavailable for %d item(s): filesystem has no stable file identity", undoUnavailable)
+		}
+		if firstFailure != nil {
+			a.state.Message += fmt.Sprintf(" · %d failed (e.g. %s: %v)", len(msg.Changes)-successes, filepath.Base(firstFailure.Path), firstFailure.Err)
+		}
 		return a, a.reloadDir()
 
 	case tea.WindowSizeMsg:
 		a.state.Width = msg.Width
 		a.state.Height = msg.Height
+		if a.state.Mode == models.ModeShellOutput {
+			a.clampShellOutputOffset()
+		}
+		if len(a.state.Files) > 0 {
+			pageSize := fileListPageSize(a.state)
+			if a.state.Cursor < a.state.Offset {
+				a.state.Offset = a.state.Cursor
+			} else if a.state.Cursor >= a.state.Offset+pageSize {
+				a.state.Offset = a.state.Cursor - pageSize + 1
+			}
+			maxOffset := max(0, len(a.state.Files)-pageSize)
+			a.state.Offset = min(a.state.Offset, maxOffset)
+		}
 		return a, a.triggerDebouncedPreview() // Update preview on resize
 
 	case tea.KeyMsg:
-		if a.state.ConfirmAction != "" {
-			switch msg.String() {
-			case "y", "Y", "enter":
-				err := a.state.ConfirmDestructor()
-				if err != nil {
-					a.state.Message = "Failed: " + err.Error()
-				} else {
-					a.state.Message = "Done: " + a.state.ConfirmAction
-				}
-				a.state.ConfirmAction = ""
-				a.state.ConfirmDestructor = nil
-				a.state.ConfirmInput = ""
-				a.state.ConfirmRequired = ""
-				a.state.ConfirmTier = models.ConfirmTierLow
-				a.state.Mode = models.ModeNormal
-				a.state.Command = ""
-				return a, a.reloadDir()
-			case "n", "N", "esc", "q":
-				a.state.Message = "Canceled"
-				a.state.ConfirmAction = ""
-				a.state.ConfirmDestructor = nil
-				a.state.ConfirmInput = ""
-				a.state.ConfirmRequired = ""
-				a.state.ConfirmTier = models.ConfirmTierLow
-				a.state.Mode = models.ModeNormal
-				a.state.Command = ""
+		if a.state.Mode == models.ModeShellOutput && a.state.ShellCommand == ":reload-config" && key.Matches(msg, a.keys.ReloadConfig) {
+			return a, a.reloadConfig()
+		}
+		if a.showKeyHelp {
+			a.showKeyHelp = false
+			if msg.Type == tea.KeyEsc {
 				return a, nil
 			}
+		}
+		if a.state.PlanningPaste && msg.String() == "esc" {
+			a.pastePlanSequence++
+			if a.pastePlanCancel != nil {
+				a.pastePlanCancel()
+				a.pastePlanCancel = nil
+			}
+			a.state.PlanningPaste = false
+			a.state.Message = "Paste planning canceled"
 			return a, nil
+		}
+		if a.state.CheckingOverwrites && msg.String() == "esc" {
+			a.overwriteSequence++
+			if a.overwriteCancel != nil {
+				a.overwriteCancel()
+				a.overwriteCancel = nil
+			}
+			a.state.CheckingOverwrites = false
+			a.state.Message = "Overwrite check canceled"
+			return a, nil
+		}
+		if a.state.ConfirmAction != "" {
+			if len(confirmationDetailLines(a.state)) > 0 {
+				switch msg.Type {
+				case tea.KeyUp:
+					a.state.ConfirmOffset = max(0, a.state.ConfirmOffset-1)
+					return a, nil
+				case tea.KeyDown:
+					a.state.ConfirmOffset = min(max(0, len(confirmationDetailLines(a.state))-1), a.state.ConfirmOffset+1)
+					return a, nil
+				case tea.KeyHome:
+					a.state.ConfirmOffset = 0
+					return a, nil
+				case tea.KeyEnd:
+					a.state.ConfirmOffset = max(0, len(confirmationDetailLines(a.state))-confirmationDetailRows(a.state))
+					return a, nil
+				case tea.KeyPgUp:
+					a.state.ConfirmOffset = max(0, a.state.ConfirmOffset-confirmationDetailRows(a.state))
+					return a, nil
+				case tea.KeyPgDown:
+					a.state.ConfirmOffset = min(max(0, len(confirmationDetailLines(a.state))-confirmationDetailRows(a.state)), a.state.ConfirmOffset+confirmationDetailRows(a.state))
+					return a, nil
+				}
+			}
+			if a.state.ConfirmRequired != "" {
+				switch msg.Type {
+				case tea.KeyEsc:
+					return a.cancelConfirmation()
+				case tea.KeyBackspace:
+					input := []rune(a.state.ConfirmInput)
+					if len(input) > 0 {
+						a.state.ConfirmInput = string(input[:len(input)-1])
+					}
+					return a, nil
+				case tea.KeyEnter:
+					if a.state.ConfirmInput != a.state.ConfirmRequired {
+						a.state.Message = "Type " + a.state.ConfirmRequired + " exactly, then press Enter"
+						return a, nil
+					}
+					return a.acceptConfirmation()
+				case tea.KeyRunes:
+					input := a.state.ConfirmInput + string(msg.Runes)
+					if len([]rune(input)) <= len([]rune(a.state.ConfirmRequired)) {
+						a.state.ConfirmInput = input
+					}
+					return a, nil
+				default:
+					return a, nil
+				}
+			}
+			switch msg.String() {
+			case "y", "Y", "enter":
+				return a.acceptConfirmation()
+			case "n", "N", "esc", "q":
+				return a.cancelConfirmation()
+			}
+			return a, nil
+		}
+		if a.state.ShowJobQueue {
+			switch {
+			case key.Matches(msg, a.keys.JobQueue), key.Matches(msg, a.keys.Esc), msg.String() == "q":
+				a.state.ShowJobQueue = false
+			case msg.Type == tea.KeyUp || msg.String() == "k":
+				if a.state.JobCursor > 0 {
+					a.state.JobCursor--
+				}
+			case msg.Type == tea.KeyDown || msg.String() == "j":
+				if a.state.JobCursor < len(a.state.Jobs)-1 {
+					a.state.JobCursor++
+				}
+			case msg.String() == "x":
+				index := len(a.state.Jobs) - 1 - a.state.JobCursor
+				if index >= 0 && index < len(a.state.Jobs) {
+					job := a.state.Jobs[index]
+					if job.Status == models.JobStatusRunning && job.Cancel != nil {
+						job.Status = models.JobStatusCanceling
+						job.Cancel()
+						a.state.Message = "Canceling job " + job.ID
+					}
+				}
+			case msg.String() == "r":
+				return a, a.retrySelectedJob()
+			case msg.String() == "c":
+				a.clearFinishedJobs()
+			}
+			return a, nil
+		}
+
+		if a.state.Mode == models.ModeNormal && a.state.ChooseDir && msg.Type == tea.KeyCtrlS {
+			a.state.ChosenPaths = []string{a.state.Cwd}
+			return a, a.requestQuit()
 		}
 
 		if handled, cmd := a.handleGlobalInput(msg); handled {
 			return a, cmd
 		}
 		count := a.consumeCount()
-		// Calculate dynamic page size
-		pageSize := a.state.Height - 8
-		if pageSize < 1 {
-			pageSize = 10 // Fallback
+		pageSize := fileListPageSize(a.state)
+		previewScrollDown := key.Matches(msg, a.keys.PreviewDown)
+		previewScrollUp := key.Matches(msg, a.keys.PreviewUp)
+		if a.state.ShowPreview && (previewScrollDown || previewScrollUp) {
+			lines := strings.Split(strings.ReplaceAll(a.state.PreviewDiffText, "\r\n", "\n"), "\n")
+			viewport := previewViewportHeight(a.state)
+			maxOffset := max(0, len(lines)-viewport)
+			if previewScrollDown {
+				a.state.PreviewOffset = min(maxOffset, a.state.PreviewOffset+count)
+			} else {
+				a.state.PreviewOffset = max(0, a.state.PreviewOffset-count)
+			}
+			return a, nil
 		}
 
 		switch a.state.Mode {
@@ -545,6 +1806,11 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			case key.Matches(msg, a.keys.Left):
 				return a.goUpDir()
+			case key.Matches(msg, a.keys.Refresh):
+				a.state.Message = "Refreshing folder…"
+				return a, a.reloadDir()
+			case key.Matches(msg, a.keys.ReloadConfig):
+				return a, a.reloadConfig()
 			case key.Matches(msg, a.keys.Right):
 				return a.enterDir()
 			case key.Matches(msg, a.keys.Enter):
@@ -554,20 +1820,21 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						for p := range a.state.Staged {
 							paths = append(paths, p)
 						}
+						sort.Strings(paths)
 						a.state.ChosenPaths = paths
-						return a, tea.Quit
+						return a, a.requestQuit()
 					}
 					if len(a.state.Files) > 0 {
 						f := a.state.Files[a.state.Cursor]
 						a.state.ChosenPaths = []string{filepath.Join(a.state.Cwd, f.Name)}
-						return a, tea.Quit
+						return a, a.requestQuit()
 					}
 				} else if a.state.ChooseFile {
 					if len(a.state.Files) > 0 {
 						f := a.state.Files[a.state.Cursor]
 						if !f.IsDir {
 							a.state.ChosenPaths = []string{filepath.Join(a.state.Cwd, f.Name)}
-							return a, tea.Quit
+							return a, a.requestQuit()
 						} else {
 							return a.enterDir()
 						}
@@ -577,7 +1844,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						f := a.state.Files[a.state.Cursor]
 						if f.IsDir {
 							a.state.ChosenPaths = []string{filepath.Join(a.state.Cwd, f.Name)}
-							return a, tea.Quit
+							return a, a.requestQuit()
 						}
 					}
 				}
@@ -585,14 +1852,26 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case key.Matches(msg, a.keys.Preview):
 				a.state.ShowPreview = !a.state.ShowPreview
 				return a, a.triggerDebouncedPreview()
+			case key.Matches(msg, a.keys.ToggleSizes):
+				a.state.ShowSizes = !a.state.ShowSizes
+				if a.state.ShowSizes {
+					a.state.Message = "File sizes shown"
+				} else {
+					a.state.Message = "File sizes hidden"
+				}
+				return a, nil
 			case key.Matches(msg, a.keys.Esc):
+				if a.state.Search != "" {
+					a.state.Search = ""
+					a.applySearch()
+					return a, a.triggerDebouncedPreview()
+				}
 				if a.state.ShowPreview {
 					a.state.ShowPreview = false
 					return a, a.triggerDebouncedPreview()
 				}
 			case key.Matches(msg, a.keys.CommandMode):
-				a.state.Mode = models.ModeCommand
-				a.state.Command = ":"
+				a.startCommandMode(":")
 			case key.Matches(msg, a.keys.SearchMode):
 				a.state.Mode = models.ModeSearch
 				a.state.Search = "/"
@@ -627,12 +1906,14 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						a.state.Favourites = append(a.state.Favourites, path)
 						a.state.Message = "Added to favourites"
 					}
-					a.saveFavourites()
+					if err := a.saveFavourites(); err != nil && a.configWritable {
+						a.state.Message = "Favourite changed for this session; " + err.Error()
+					}
 					a.updateFavouritesFilter()
 					return a, nil
 				}
 			case key.Matches(msg, a.keys.Quit):
-				return a, tea.Quit
+				return a, a.requestQuit()
 			case key.Matches(msg, a.keys.Stage):
 				if len(a.state.Files) > 0 {
 					for i := 0; i < count; i++ {
@@ -657,6 +1938,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			case key.Matches(msg, a.keys.JobQueue):
 				a.state.ShowJobQueue = !a.state.ShowJobQueue
+				a.state.JobCursor = 0
 				return a, nil
 			case key.Matches(msg, a.keys.OpenExternal):
 				return a, a.openSelectedExternally()
@@ -702,12 +1984,12 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case key.Matches(msg, a.keys.Esc), key.Matches(msg, a.keys.GitConflicts):
 				a.state.Mode = models.ModeNormal
 				return a, nil
-			case key.Matches(msg, a.keys.Up):
+			case key.Matches(msg, a.keys.Up) || key.Matches(msg, a.keys.FinderUp):
 				if a.state.GitConflictCursor > 0 {
 					a.state.GitConflictCursor--
 				}
 				return a, nil
-			case key.Matches(msg, a.keys.Down):
+			case key.Matches(msg, a.keys.Down) || key.Matches(msg, a.keys.FinderDown):
 				if a.state.GitConflictCursor < len(a.state.GitConflicts)-1 {
 					a.state.GitConflictCursor++
 				}
@@ -716,30 +1998,70 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return a, a.jumpToConflict(a.state.GitConflictCursor)
 			}
 
+		case models.ModeGitChanges:
+			switch {
+			case key.Matches(msg, a.keys.Esc):
+				a.state.Mode = models.ModeNormal
+				return a, nil
+			case key.Matches(msg, a.keys.Up) || key.Matches(msg, a.keys.FinderUp):
+				if a.state.GitChangeCursor > 0 {
+					a.state.GitChangeCursor--
+				}
+				return a, nil
+			case key.Matches(msg, a.keys.Down) || key.Matches(msg, a.keys.FinderDown):
+				if a.state.GitChangeCursor < len(a.state.GitChanges)-1 {
+					a.state.GitChangeCursor++
+				}
+				return a, nil
+			case key.Matches(msg, a.keys.Enter):
+				return a, a.jumpToGitChange(a.state.GitChangeCursor)
+			}
+
 		case models.ModeCommand:
+			if isCommandCompletionMessage(a.state.Message) && !key.Matches(msg, a.keys.Tab) {
+				a.state.Message = ""
+			}
 			switch {
 			case msg.Type == tea.KeyUp:
-				if a.state.HistoryIndex > 0 {
-					a.state.HistoryIndex--
-					a.state.Command = a.state.CommandHistory[a.state.HistoryIndex]
+				if len(a.state.CommandHistory) > 0 {
+					start := a.state.HistoryIndex - 1
+					if a.state.HistoryIndex >= len(a.state.CommandHistory) {
+						a.commandHistoryDraft = a.state.Command
+						a.commandHistoryPrefix = a.state.Command
+						start = len(a.state.CommandHistory) - 1
+					}
+					if index := findCommandHistory(a.state.CommandHistory, start, -1, a.commandHistoryPrefix); index >= 0 {
+						a.state.HistoryIndex = index
+						a.state.Command = a.state.CommandHistory[index]
+					}
 				}
 			case msg.Type == tea.KeyDown:
-				if a.state.HistoryIndex < len(a.state.CommandHistory)-1 {
-					a.state.HistoryIndex++
-					a.state.Command = a.state.CommandHistory[a.state.HistoryIndex]
-				} else {
-					a.state.HistoryIndex = len(a.state.CommandHistory)
-					a.state.Command = ":"
+				if a.state.HistoryIndex < len(a.state.CommandHistory) {
+					if index := findCommandHistory(a.state.CommandHistory, a.state.HistoryIndex+1, 1, a.commandHistoryPrefix); index >= 0 {
+						a.state.HistoryIndex = index
+						a.state.Command = a.state.CommandHistory[index]
+					} else {
+						a.state.HistoryIndex = len(a.state.CommandHistory)
+						a.state.Command = a.commandHistoryDraft
+					}
 				}
 			case key.Matches(msg, a.keys.Esc):
 				a.state.Mode = models.ModeNormal
 				a.state.Command = ""
+				a.state.HistoryIndex = len(a.state.CommandHistory)
+				a.commandHistoryDraft = ""
+				a.commandHistoryPrefix = ""
 			case key.Matches(msg, a.keys.Enter):
 				cmd := a.state.Command
-				if len(a.state.CommandHistory) == 0 || (len(a.state.CommandHistory) > 0 && a.state.CommandHistory[len(a.state.CommandHistory)-1] != cmd) {
+				if validCommandHistoryEntry(cmd) && (len(a.state.CommandHistory) == 0 || a.state.CommandHistory[len(a.state.CommandHistory)-1] != cmd) {
 					a.state.CommandHistory = append(a.state.CommandHistory, cmd)
+					if len(a.state.CommandHistory) > maxCommandHistory {
+						a.state.CommandHistory = append([]string(nil), a.state.CommandHistory[len(a.state.CommandHistory)-maxCommandHistory:]...)
+					}
 				}
+				a.persistCommandHistory()
 				a.state.HistoryIndex = len(a.state.CommandHistory)
+				a.commandHistoryDraft = ""
 				if len(cmd) > 0 && cmd[0] == ':' {
 					cmd = cmd[1:]
 				}
@@ -747,17 +2069,20 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.state.Command = ""
 				return a.runCommand(cmd)
 			case key.Matches(msg, a.keys.Tab):
-				a.autocompleteCommand()
+				return a, a.autocompleteCommand()
 			case key.Matches(msg, a.keys.Backspace):
 				if len(a.state.Command) > 1 {
-					a.state.Command = a.state.Command[:len(a.state.Command)-1]
+					a.state.Command = removeLastRune(a.state.Command)
 				} else {
 					a.state.Mode = models.ModeNormal
 					a.state.Command = ""
+					a.state.HistoryIndex = len(a.state.CommandHistory)
+					a.commandHistoryDraft = ""
+					a.commandHistoryPrefix = ""
 				}
 			default:
-				if len(msg.String()) == 1 {
-					a.state.Command += msg.String()
+				if text, ok := typedInputText(msg); ok {
+					a.state.Command += text
 				}
 			}
 
@@ -783,30 +2108,26 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					a.state.Message = err.Error()
 					return a, nil
 				}
-				if err := createItems(a.state.Cwd, items); err != nil {
-					a.state.Message = err.Error()
-					return a, nil
-				}
-				return a, a.reloadDir()
+				return a, a.startCreateItemsMutation("Created items", "Creating items…", items)
 			case key.Matches(msg, a.keys.Backspace):
 				if a.state.NewItemInput != "" {
-					a.state.NewItemInput = a.state.NewItemInput[:len(a.state.NewItemInput)-1]
+					a.state.NewItemInput = removeLastRune(a.state.NewItemInput)
 				}
 			default:
-				if len(msg.String()) == 1 {
-					a.state.NewItemInput += msg.String()
+				if text, ok := typedInputText(msg); ok {
+					a.state.NewItemInput += text
 				}
 			}
 
 		case models.ModeSearch:
 			switch {
-			case key.Matches(msg, a.keys.Right):
+			case msg.Type == tea.KeyRight:
 				a.state.Mode = models.ModeNormal
 				return a.enterDir()
-			case key.Matches(msg, a.keys.Left):
+			case msg.Type == tea.KeyLeft:
 				a.state.Mode = models.ModeNormal
 				return a.goUpDir()
-			case key.Matches(msg, a.keys.Down):
+			case msg.Type == tea.KeyDown:
 				moved := false
 				for i := 0; i < count && a.state.Cursor < len(a.state.Files)-1; i++ {
 					a.state.Cursor++
@@ -818,7 +2139,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if moved {
 					return a, a.triggerDebouncedPreview()
 				}
-			case key.Matches(msg, a.keys.Up):
+			case msg.Type == tea.KeyUp:
 				moved := false
 				for i := 0; i < count && a.state.Cursor > 0; i++ {
 					a.state.Cursor--
@@ -839,7 +2160,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.state.Mode = models.ModeNormal
 			case key.Matches(msg, a.keys.Backspace):
 				if len(a.state.Search) > 1 {
-					a.state.Search = a.state.Search[:len(a.state.Search)-1]
+					a.state.Search = removeLastRune(a.state.Search)
 				} else {
 					a.state.Mode = models.ModeNormal
 					a.state.Search = ""
@@ -847,8 +2168,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.applySearch()
 				return a, a.triggerDebouncedPreview()
 			default:
-				if len(msg.String()) == 1 {
-					a.state.Search += msg.String()
+				if text, ok := typedInputText(msg); ok {
+					a.state.Search += text
 				}
 				a.applySearch()
 				return a, a.triggerDebouncedPreview()
@@ -856,37 +2177,40 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		case models.ModeFavourites:
 			switch {
-			case key.Matches(msg, a.keys.Esc), key.Matches(msg, a.keys.ToggleFavs):
+			case key.Matches(msg, a.keys.Esc), !a.state.FavouritesSearch && key.Matches(msg, a.keys.ToggleFavs):
 				a.state.Mode = models.ModeNormal
 				a.state.FavouritesSearch = false
 				a.state.FavouritesQuery = ""
 				a.state.FavouritesFiltered = nil
 				return a, nil
-			case key.Matches(msg, a.keys.SearchMode):
+			case !a.state.FavouritesSearch && key.Matches(msg, a.keys.SearchMode):
 				a.state.FavouritesSearch = true
 				a.state.FavouritesQuery = ""
+				a.state.FavCursor = 0
 				a.updateFavouritesFilter()
 				return a, nil
-			case key.Matches(msg, a.keys.Up):
+			case msg.Type == tea.KeyUp || key.Matches(msg, a.keys.FinderUp) || (!a.state.FavouritesSearch && key.Matches(msg, a.keys.Up)):
 				max := len(a.favouritesView()) - 1
 				for i := 0; i < count && a.state.FavCursor > 0 && max >= 0; i++ {
 					a.state.FavCursor--
 				}
 				return a, nil
-			case key.Matches(msg, a.keys.Down):
+			case msg.Type == tea.KeyDown || key.Matches(msg, a.keys.FinderDown) || (!a.state.FavouritesSearch && key.Matches(msg, a.keys.Down)):
 				max := len(a.favouritesView()) - 1
 				for i := 0; i < count && a.state.FavCursor < max; i++ {
 					a.state.FavCursor++
 				}
 				return a, nil
-			case key.Matches(msg, a.keys.MarkFav):
+			case !a.state.FavouritesSearch && key.Matches(msg, a.keys.MarkFav):
 				if len(a.favouritesView()) > 0 {
 					selected := a.favouritesView()[a.state.FavCursor]
 					idx := indexOfString(a.state.Favourites, selected)
 					if idx >= 0 {
 						a.state.Favourites = append(a.state.Favourites[:idx], a.state.Favourites[idx+1:]...)
 						a.state.Message = "Removed from favourites"
-						a.saveFavourites()
+						if err := a.saveFavourites(); err != nil && a.configWritable {
+							a.state.Message = "Favourite changed for this session; " + err.Error()
+						}
 						a.updateFavouritesFilter()
 						if a.state.FavCursor >= len(a.favouritesView()) {
 							a.state.FavCursor = len(a.favouritesView()) - 1
@@ -900,37 +2224,29 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case key.Matches(msg, a.keys.Enter):
 				if len(a.favouritesView()) > 0 {
 					target := a.favouritesView()[a.state.FavCursor]
-					info, err := os.Stat(target)
-					if err != nil {
-						a.state.Message = "Favourite not found"
-						return a, nil
-					}
-					a.history = append(a.history, HistoryItem{Cwd: a.state.Cwd, Cursor: a.state.Cursor})
-					a.clearForwardHistory()
-					if info.IsDir() {
-						a.state.Cwd = target
-						a.state.PendingSelect = ""
-					} else {
-						a.state.Cwd = filepath.Dir(target)
-						a.state.PendingSelect = filepath.Base(target)
-					}
-					a.clearForwardHistory()
-					a.state.Mode = models.ModeNormal
-					return a, a.reloadDir()
+					return a, a.loadFavourite(target)
 				}
+				return a, nil
+			case msg.Type == tea.KeyCtrlU:
+				a.state.FavouritesQuery = ""
+				a.state.FavouritesSearch = true
+				a.updateFavouritesFilter()
 				return a, nil
 			default:
 				if a.state.FavouritesSearch {
 					switch {
 					case key.Matches(msg, a.keys.Backspace):
 						if len(a.state.FavouritesQuery) > 0 {
-							a.state.FavouritesQuery = a.state.FavouritesQuery[:len(a.state.FavouritesQuery)-1]
+							a.state.FavouritesQuery = removeLastRune(a.state.FavouritesQuery)
+							a.state.FavCursor = 0
 							a.updateFavouritesFilter()
 						} else {
 							a.state.FavouritesSearch = false
 						}
-					case len(msg.String()) == 1:
-						a.state.FavouritesQuery += msg.String()
+					case typedInputMatches(msg):
+						text, _ := typedInputText(msg)
+						a.state.FavouritesQuery += text
+						a.state.FavCursor = 0
 						a.updateFavouritesFilter()
 					}
 					return a, nil
@@ -939,24 +2255,25 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		case models.ModeMounts:
 			switch {
-			case key.Matches(msg, a.keys.Esc), key.Matches(msg, a.keys.Mounts):
+			case key.Matches(msg, a.keys.Esc), !a.state.MountsSearch && key.Matches(msg, a.keys.Mounts):
 				a.state.Mode = models.ModeNormal
 				a.state.MountsSearch = false
 				a.state.MountsQuery = ""
 				a.state.MountsFiltered = nil
 				return a, nil
-			case key.Matches(msg, a.keys.SearchMode):
+			case !a.state.MountsSearch && key.Matches(msg, a.keys.SearchMode):
 				a.state.MountsSearch = true
 				a.state.MountsQuery = ""
+				a.state.MountCursor = 0
 				a.updateMountsFilter()
 				return a, nil
-			case key.Matches(msg, a.keys.Up):
+			case msg.Type == tea.KeyUp || key.Matches(msg, a.keys.FinderUp) || (!a.state.MountsSearch && key.Matches(msg, a.keys.Up)):
 				max := len(a.mountsView()) - 1
 				for i := 0; i < count && a.state.MountCursor > 0 && max >= 0; i++ {
 					a.state.MountCursor--
 				}
 				return a, nil
-			case key.Matches(msg, a.keys.Down):
+			case msg.Type == tea.KeyDown || key.Matches(msg, a.keys.FinderDown) || (!a.state.MountsSearch && key.Matches(msg, a.keys.Down)):
 				max := len(a.mountsView()) - 1
 				for i := 0; i < count && a.state.MountCursor < max; i++ {
 					a.state.MountCursor++
@@ -967,48 +2284,27 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return a, nil
 				}
 				target := a.mountsView()[a.state.MountCursor]
-				info, err := os.Stat(target)
-				if err != nil {
-					a.state.Message = "Mount not found"
-					return a, nil
-				}
-				if !info.IsDir() {
-					a.state.Message = "Not a directory"
-					return a, nil
-				}
-				files, err := fs.ListDir(target)
-				if err != nil {
-					a.state.Message = err.Error()
-					return a, nil
-				}
-				a.history = append(a.history, HistoryItem{
-					Cwd:    a.state.Cwd,
-					Cursor: a.state.Cursor,
-				})
-				a.clearForwardHistory()
-				a.state.Cwd = target
-				a.state.AllFiles = files
-				a.state.Search = ""
-				a.applySearch()
-				a.state.Cursor = 0
-				a.state.Offset = 0
-				a.state.Mode = models.ModeNormal
-				a.state.IsGitRepo = isGitRepo(target)
-				a.state.GitStatus = fs.GetGitStatus(target)
-				a.state.GitIgnored = nil
-				return a, a.triggerDebouncedPreview()
+				return a, a.loadDirectory(target, &directoryNavigation{Target: target, Source: a.captureHistory(), NormalMode: true, ErrorPrefix: "Cannot open mount: "})
+			case msg.Type == tea.KeyCtrlU:
+				a.state.MountsQuery = ""
+				a.state.MountsSearch = true
+				a.updateMountsFilter()
+				return a, nil
 			default:
 				if a.state.MountsSearch {
 					switch {
 					case key.Matches(msg, a.keys.Backspace):
 						if len(a.state.MountsQuery) > 0 {
-							a.state.MountsQuery = a.state.MountsQuery[:len(a.state.MountsQuery)-1]
+							a.state.MountsQuery = removeLastRune(a.state.MountsQuery)
+							a.state.MountCursor = 0
 							a.updateMountsFilter()
 						} else {
 							a.state.MountsSearch = false
 						}
-					case len(msg.String()) == 1:
-						a.state.MountsQuery += msg.String()
+					case typedInputMatches(msg):
+						text, _ := typedInputText(msg)
+						a.state.MountsQuery += text
+						a.state.MountCursor = 0
 						a.updateMountsFilter()
 					}
 					return a, nil
@@ -1018,25 +2314,28 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case models.ModeFZF:
 			switch {
 			case key.Matches(msg, a.keys.Esc):
-				a.state.Mode = models.ModeNormal
-				a.state.FzfQuery = ""
-				a.state.FzfResults = nil
-			case msg.Type == tea.KeyUp:
+				a.closeFzf()
+				return a, a.continueMacroPlayback()
+			case key.Matches(msg, a.keys.FinderUp) || msg.Type == tea.KeyUp || msg.String() == "shift+tab":
 				for i := 0; i < count && a.state.FzfCursor > 0; i++ {
 					a.state.FzfCursor--
 				}
-			case msg.Type == tea.KeyDown:
-				for i := 0; i < count && a.state.FzfCursor < len(a.state.FzfResults)-1; i++ {
-					a.state.FzfCursor++
-				}
+			case key.Matches(msg, a.keys.FinderDown) || msg.Type == tea.KeyDown || msg.String() == "tab":
+				a.moveFzfCursorDown(count)
 			case key.Matches(msg, a.keys.Enter):
 				if len(a.state.FzfResults) > 0 && a.state.FzfCursor < len(a.state.FzfResults) {
 					target := a.state.FzfResults[a.state.FzfCursor]
-					a.state.Mode = models.ModeNormal
-					a.state.FzfQuery = ""
-					a.state.FzfResults = nil
-					// Try to navigate to it
-					for i, f := range a.state.AllFiles {
+					if a.state.FzfRecursive {
+						return a.jumpToFoundPath(target)
+					}
+					a.closeFzf()
+					// Resolve the name against the visible, sorted list.
+					a.state.Search = ""
+					if strings.HasPrefix(target, ".") {
+						a.state.ShowHidden = true
+					}
+					a.applySearch()
+					for i, f := range a.state.Files {
 						if f.Name == target {
 							a.state.Cursor = i
 							if a.state.Cursor >= a.state.Offset+pageSize {
@@ -1047,16 +2346,22 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 							break
 						}
 					}
-					return a, a.triggerDebouncedPreview()
+					return a, tea.Batch(a.triggerDebouncedPreview(), a.continueMacroPlayback())
 				}
 			case key.Matches(msg, a.keys.Backspace):
 				if len(a.state.FzfQuery) > 0 {
-					a.state.FzfQuery = a.state.FzfQuery[:len(a.state.FzfQuery)-1]
+					a.state.FzfQuery = removeLastRune(a.state.FzfQuery)
+					a.state.FzfCursor = 0
 					a.updateFzf()
 				}
+			case msg.String() == "ctrl+u":
+				a.state.FzfQuery = ""
+				a.state.FzfCursor = 0
+				a.updateFzf()
 			default:
-				if len(msg.String()) == 1 {
-					a.state.FzfQuery += msg.String()
+				if text, ok := typedInputText(msg); ok {
+					a.state.FzfQuery += text
+					a.state.FzfCursor = 0
 					a.updateFzf()
 				}
 			}
@@ -1068,11 +2373,11 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.state.PaletteQuery = ""
 				a.state.PaletteResults = nil
 				a.state.PaletteCursor = 0
-			case key.Matches(msg, a.keys.Up):
+			case msg.Type == tea.KeyUp || key.Matches(msg, a.keys.FinderUp):
 				if a.state.PaletteCursor > 0 {
 					a.state.PaletteCursor--
 				}
-			case key.Matches(msg, a.keys.Down):
+			case msg.Type == tea.KeyDown || key.Matches(msg, a.keys.FinderDown):
 				if a.state.PaletteCursor < len(a.state.PaletteResults)-1 {
 					a.state.PaletteCursor++
 				}
@@ -1083,26 +2388,33 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					if a.state.CommandUsageHistory == nil {
 						a.state.CommandUsageHistory = make(map[string]int)
 					}
-					a.state.CommandUsageHistory[selectedName]++
+					if a.state.CommandUsageHistory[selectedName] < 1_000_000 {
+						a.state.CommandUsageHistory[selectedName]++
+					}
+					a.persistCommandHistory()
 
 					a.state.Mode = models.ModeNormal
 					a.state.PaletteQuery = ""
 					a.state.PaletteResults = nil
 					a.state.PaletteCursor = 0
+					if metadata, ok := a.commandMetadata(selectedName); ok && strings.HasPrefix(strings.TrimSpace(metadata.Args), "<") {
+						a.startCommandMode(":" + selectedName + " ")
+						return a, nil
+					}
 
 					// Execute the selected command
 					return a.runCommand(selectedName)
 				}
 			case key.Matches(msg, a.keys.Backspace):
 				if len(a.state.PaletteQuery) > 0 {
-					a.state.PaletteQuery = a.state.PaletteQuery[:len(a.state.PaletteQuery)-1]
+					a.state.PaletteQuery = removeLastRune(a.state.PaletteQuery)
 				} else {
 					a.state.Mode = models.ModeNormal
 					a.state.PaletteQuery = ""
 					a.state.PaletteResults = nil
 					a.state.PaletteCursor = 0
 				}
-				results := FuzzyMatchCommands(a.state.PaletteQuery)
+				results := a.commandPaletteCommands(a.state.PaletteQuery)
 				a.state.PaletteResults = a.state.PaletteResults[:0]
 				for _, cmd := range results {
 					a.state.PaletteResults = append(a.state.PaletteResults, cmd.Name)
@@ -1116,9 +2428,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					}
 				}
 			default:
-				if len(msg.String()) == 1 {
-					a.state.PaletteQuery += msg.String()
-					results := FuzzyMatchCommands(a.state.PaletteQuery)
+				if text, ok := typedInputText(msg); ok {
+					a.state.PaletteQuery += text
+					results := a.commandPaletteCommands(a.state.PaletteQuery)
 					a.state.PaletteResults = a.state.PaletteResults[:0]
 					for _, cmd := range results {
 						a.state.PaletteResults = append(a.state.PaletteResults, cmd.Name)
@@ -1135,23 +2447,23 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.state.MacroPlayQuery = ""
 				a.state.MacroPlayResults = nil
 				a.state.MacroPlayCursor = 0
-			case key.Matches(msg, a.keys.Up):
+			case msg.Type == tea.KeyUp:
 				if a.state.MacroPlayCursor > 0 {
 					a.state.MacroPlayCursor--
 				}
-			case key.Matches(msg, a.keys.Down):
+			case msg.Type == tea.KeyDown:
 				if a.state.MacroPlayCursor < len(a.state.MacroPlayResults)-1 {
 					a.state.MacroPlayCursor++
 				}
 			case key.Matches(msg, a.keys.Enter):
 				if len(a.state.MacroPlayResults) > 0 && a.state.MacroPlayCursor < len(a.state.MacroPlayResults) {
 					selectedName := a.state.MacroPlayResults[a.state.MacroPlayCursor]
-					
+
 					a.state.Mode = models.ModeNormal
 					a.state.MacroPlayQuery = ""
 					a.state.MacroPlayResults = nil
 					a.state.MacroPlayCursor = 0
-					
+
 					cmds, err := a.macroStore.PlayMacro(selectedName)
 					if err != nil {
 						a.state.Message = err.Error()
@@ -1168,7 +2480,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			case key.Matches(msg, a.keys.Backspace):
 				if len(a.state.MacroPlayQuery) > 0 {
-					a.state.MacroPlayQuery = a.state.MacroPlayQuery[:len(a.state.MacroPlayQuery)-1]
+					a.state.MacroPlayQuery = removeLastRune(a.state.MacroPlayQuery)
+					a.state.MacroPlayCursor = 0
 				} else {
 					a.state.Mode = models.ModeNormal
 					a.state.MacroPlayQuery = ""
@@ -1177,8 +2490,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				a.updateMacroPlayResults()
 			default:
-				if len(msg.String()) == 1 {
-					a.state.MacroPlayQuery += msg.String()
+				if text, ok := typedInputText(msg); ok {
+					a.state.MacroPlayQuery += text
+					a.state.MacroPlayCursor = 0
 					a.updateMacroPlayResults()
 				}
 			}
@@ -1189,13 +2503,27 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.state.Mode = models.ModeNormal
 				a.state.ShellOutput = ""
 				a.state.ShellCommand = ""
-				return a, nil
+				a.state.ShellOutputOffset = 0
+				return a, a.continueMacroPlayback()
 			case key.Matches(msg, a.keys.CommandMode):
-				a.state.Mode = models.ModeCommand
-				a.state.Command = ":"
+				a.startCommandMode(":")
 				a.state.ShellOutput = ""
 				a.state.ShellCommand = ""
+				a.state.ShellOutputOffset = 0
 				return a, nil
+			case key.Matches(msg, a.keys.Up):
+				a.scrollShellOutput(-1)
+			case key.Matches(msg, a.keys.Down):
+				a.scrollShellOutput(1)
+			case msg.Type == tea.KeyPgUp:
+				a.scrollShellOutput(-shellOutputGeometry(a.state).Rows)
+			case msg.Type == tea.KeyPgDown:
+				a.scrollShellOutput(shellOutputGeometry(a.state).Rows)
+			case msg.Type == tea.KeyHome:
+				a.state.ShellOutputOffset = 0
+			case msg.Type == tea.KeyEnd:
+				a.state.ShellOutputOffset = len(shellOutputRows(a.state))
+				a.clampShellOutputOffset()
 			}
 
 		case models.ModeMacroRecord:
@@ -1219,12 +2547,12 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return a, nil
 			case key.Matches(msg, a.keys.Backspace):
 				if len(a.state.MacroRecordingInput) > 0 {
-					a.state.MacroRecordingInput = a.state.MacroRecordingInput[:len(a.state.MacroRecordingInput)-1]
+					a.state.MacroRecordingInput = removeLastRune(a.state.MacroRecordingInput)
 					a.state.Message = fmt.Sprintf("Macro name: %s", a.state.MacroRecordingInput)
 				}
 			default:
-				if len(msg.String()) == 1 {
-					a.state.MacroRecordingInput += msg.String()
+				if text, ok := typedInputText(msg); ok {
+					a.state.MacroRecordingInput += text
 					a.state.Message = fmt.Sprintf("Macro name: %s", a.state.MacroRecordingInput)
 				}
 			}
@@ -1234,30 +2562,79 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return a, nil
 }
 
-func (a *App) applySearch() {
-	var baseList []models.FileInfo
-	if !a.state.ShowHidden {
-		for _, f := range a.state.AllFiles {
-			if !strings.HasPrefix(f.Name, ".") || (len(a.state.Search) > 1 && strings.HasPrefix(a.state.Search[1:], ".")) {
-				baseList = append(baseList, f)
-			}
+func permissionsChangeFeedback(path string, mode os.FileMode, goos string) string {
+	if goos == "windows" {
+		path = strings.ReplaceAll(path, `\`, "/")
+	}
+	name := filepath.Base(path)
+	if goos == "windows" {
+		if mode.Perm()&0o200 == 0 {
+			return "Marked " + name + " read-only"
 		}
-	} else {
-		baseList = append([]models.FileInfo(nil), a.state.AllFiles...)
+		return "Cleared read-only attribute for " + name
+	}
+	return fmt.Sprintf("Permissions set to %04o for %s", mode.Perm(), name)
+}
+
+func appendJobWarning(job *models.Job, warning string) {
+	for _, existing := range job.Warnings {
+		if existing == warning {
+			return
+		}
+	}
+	job.Warnings = append(job.Warnings, warning)
+	if len(job.Warnings) > 8 {
+		job.Warnings = append([]string(nil), job.Warnings[len(job.Warnings)-8:]...)
+	}
+}
+
+func (a *App) applySearch() {
+	selected := a.captureHistory().Selected
+	if !a.allFilesSorted || a.allFilesSortMode != a.state.SortMode || a.allFilesReversed != a.state.SortReverse {
+		sortFiles(a.state.AllFiles, a.state.SortMode, a.state.SortReverse)
+		a.allFilesSorted = true
+		a.allFilesSortMode = a.state.SortMode
+		a.allFilesReversed = a.state.SortReverse
+		a.allFilesSearchNames = nil
+	}
+	if len(a.allFilesSearchNames) != len(a.state.AllFiles) {
+		a.allFilesSearchNames = make([]string, len(a.state.AllFiles))
+		for i, file := range a.state.AllFiles {
+			a.allFilesSearchNames[i] = strings.ToLower(file.Name)
+		}
 	}
 
-	if len(a.state.Search) <= 1 {
-		a.state.Files = baseList
-	} else {
-		pattern := strings.ToLower(a.state.Search[1:])
-		var filtered []models.FileInfo
-		for _, f := range baseList {
-			if strings.Contains(strings.ToLower(f.Name), pattern) {
-				filtered = append(filtered, f)
+	pattern := ""
+	caseSensitive := false
+	if len(a.state.Search) > 1 {
+		pattern = a.state.Search[1:]
+		caseSensitive = strings.IndexFunc(pattern, unicode.IsUpper) >= 0
+		if !caseSensitive {
+			pattern = strings.ToLower(pattern)
+		}
+	}
+	capacity := len(a.state.AllFiles)
+	if pattern != "" {
+		capacity = min(capacity, 64)
+	}
+	files := make([]models.FileInfo, 0, capacity)
+	showHiddenBySearch := strings.HasPrefix(pattern, ".")
+	for i, file := range a.state.AllFiles {
+		if !a.state.ShowHidden && strings.HasPrefix(file.Name, ".") && !showHiddenBySearch {
+			continue
+		}
+		if pattern != "" {
+			name := a.allFilesSearchNames[i]
+			if caseSensitive {
+				name = file.Name
+			}
+			if !strings.Contains(name, pattern) {
+				continue
 			}
 		}
-		a.state.Files = filtered
+		files = append(files, file)
 	}
+	a.state.Files = files
 
 	if len(a.state.Files) == 0 {
 		a.state.Cursor = 0
@@ -1265,8 +2642,18 @@ func (a *App) applySearch() {
 		a.state.Cursor = len(a.state.Files) - 1
 	}
 
-	// Apply sorting
-	sortFiles(a.state.Files, a.state.SortMode, a.state.SortReverse)
+	selectedFound := false
+	for i, file := range a.state.Files {
+		if file.Name == selected {
+			a.state.Cursor = i
+			selectedFound = true
+			break
+		}
+	}
+	if pattern != "" && !selectedFound {
+		a.state.Cursor = 0
+		a.state.Offset = 0
+	}
 
 	if a.state.Cursor >= len(a.state.Files) {
 		a.state.Cursor = len(a.state.Files) - 1
@@ -1274,10 +2661,7 @@ func (a *App) applySearch() {
 	if a.state.Cursor < 0 {
 		a.state.Cursor = 0
 	}
-	pageSize := a.state.Height - 8
-	if pageSize < 1 {
-		pageSize = 10
-	}
+	pageSize := fileListPageSize(a.state)
 	if len(a.state.Files) == 0 {
 		a.state.Offset = 0
 		return
@@ -1299,40 +2683,250 @@ func sortFiles(files []models.FileInfo, mode string, reverse bool) {
 	if mode == "" {
 		mode = "name"
 	}
+	if mode == "ext" {
+		sortFilesByExtension(files, reverse)
+		return
+	}
 	sort.SliceStable(files, func(i, j int) bool {
 		if files[i].IsDir != files[j].IsDir {
 			return files[i].IsDir
 		}
-		var res bool
+		comparison := 0
 		switch mode {
 		case "size":
-			res = files[i].Size > files[j].Size
+			comparison = cmp.Compare(files[j].Size, files[i].Size)
 		case "time":
-			res = files[i].ModTime.After(files[j].ModTime)
+			comparison = files[j].ModTime.Compare(files[i].ModTime)
 		case "ext":
-			extI := strings.ToLower(filepath.Ext(files[i].Name))
-			extJ := strings.ToLower(filepath.Ext(files[j].Name))
-			if extI == extJ {
-				res = strings.ToLower(files[i].Name) < strings.ToLower(files[j].Name)
-			} else {
-				res = extI < extJ
-			}
-		default: // "name"
-			res = strings.ToLower(files[i].Name) < strings.ToLower(files[j].Name)
+			comparison = util.CompareFolded(filepath.Ext(files[i].Name), filepath.Ext(files[j].Name))
+		}
+		if comparison == 0 {
+			comparison = util.NaturalCompare(files[i].Name, files[j].Name)
+		}
+		if comparison == 0 {
+			comparison = strings.Compare(files[i].Name, files[j].Name)
 		}
 		if reverse {
-			return !res
+			return comparison > 0
 		}
-		return res
+		return comparison < 0
 	})
 }
 
-func (a *App) updateFzf() {
-	var names []string
-	for _, f := range a.state.AllFiles {
-		names = append(names, f.Name)
+func sortFilesByExtension(files []models.FileInfo, reverse bool) {
+	if extensionFilesAreOrdered(files, reverse) {
+		return
 	}
-	a.state.FzfResults = search.FuzzyFind(names, a.state.FzfQuery)
+	if extensionCardinalityIsHigh(files) {
+		sortFilesByExtensionComparator(files, reverse)
+		return
+	}
+	type groupKey struct {
+		directory bool
+		extension string
+	}
+	type extensionGroup struct {
+		key   groupKey
+		count int
+		files []int
+	}
+
+	groups := make([]extensionGroup, 0)
+	groupIndexes := make(map[groupKey]int)
+	foldedExtensions := make(map[string]string)
+	maxGroups := max(32, len(files)/32)
+	fileGroups := make([]int, len(files))
+	for i, file := range files {
+		extension := filepath.Ext(file.Name)
+		folded, ok := foldedExtensions[extension]
+		if !ok {
+			folded = strings.ToLower(extension)
+			foldedExtensions[extension] = folded
+		}
+		key := groupKey{directory: file.IsDir, extension: folded}
+		index, ok := groupIndexes[key]
+		if !ok {
+			index = len(groups)
+			groupIndexes[key] = index
+			groups = append(groups, extensionGroup{key: key})
+			if len(groups) > maxGroups {
+				sortFilesByExtensionComparator(files, reverse)
+				return
+			}
+		}
+		fileGroups[i] = index
+		groups[index].count++
+	}
+	for i := range groups {
+		groups[i].files = make([]int, 0, groups[i].count)
+	}
+	for i, groupIndex := range fileGroups {
+		groups[groupIndex].files = append(groups[groupIndex].files, i)
+	}
+
+	sort.Slice(groups, func(i, j int) bool {
+		left, right := groups[i].key, groups[j].key
+		if left.directory != right.directory {
+			return left.directory
+		}
+		comparison := util.CompareFolded(left.extension, right.extension)
+		if reverse {
+			return comparison > 0
+		}
+		return comparison < 0
+	})
+
+	orderedIndexes := make([]int, 0, len(files))
+	for _, group := range groups {
+		sort.SliceStable(group.files, func(i, j int) bool {
+			left, right := files[group.files[i]].Name, files[group.files[j]].Name
+			comparison := util.NaturalCompare(left, right)
+			if comparison == 0 {
+				comparison = strings.Compare(left, right)
+			}
+			if reverse {
+				return comparison > 0
+			}
+			return comparison < 0
+		})
+		orderedIndexes = append(orderedIndexes, group.files...)
+	}
+	visited := make([]bool, len(files))
+	for start, source := range orderedIndexes {
+		if visited[start] {
+			continue
+		}
+		if source == start {
+			visited[start] = true
+			continue
+		}
+		original := files[start]
+		current := start
+		for {
+			visited[current] = true
+			next := orderedIndexes[current]
+			if next == start {
+				files[current] = original
+				break
+			}
+			files[current] = files[next]
+			current = next
+		}
+	}
+}
+
+func extensionCardinalityIsHigh(files []models.FileInfo) bool {
+	const sampleSize = 256
+	if len(files) < sampleSize {
+		return false
+	}
+	unique := make(map[string]struct{}, sampleSize)
+	foldedExtensions := make(map[string]string)
+	for sample := 0; sample < sampleSize; sample++ {
+		index := sample * len(files) / sampleSize
+		rawExtension := filepath.Ext(files[index].Name)
+		extension, ok := foldedExtensions[rawExtension]
+		if !ok {
+			extension = strings.ToLower(rawExtension)
+			foldedExtensions[rawExtension] = extension
+		}
+		unique[extension] = struct{}{}
+	}
+	return len(unique)*100 >= sampleSize*99
+}
+
+func extensionFilesAreOrdered(files []models.FileInfo, reverse bool) bool {
+	for i := 1; i < len(files); i++ {
+		left, right := files[i-1], files[i]
+		if left.IsDir != right.IsDir {
+			if right.IsDir {
+				return false
+			}
+			continue
+		}
+		comparison := util.CompareFolded(filepath.Ext(left.Name), filepath.Ext(right.Name))
+		if comparison == 0 {
+			comparison = util.NaturalCompare(left.Name, right.Name)
+		}
+		if comparison == 0 {
+			comparison = strings.Compare(left.Name, right.Name)
+		}
+		if reverse {
+			comparison = -comparison
+		}
+		if comparison > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func sortFilesByExtensionComparator(files []models.FileInfo, reverse bool) {
+	type extensionSortKey struct {
+		index     int
+		extension string
+	}
+	keys := make([]extensionSortKey, len(files))
+	for index, file := range files {
+		keys[index] = extensionSortKey{index: index, extension: strings.ToLower(filepath.Ext(file.Name))}
+	}
+	slices.SortFunc(keys, func(left, right extensionSortKey) int {
+		leftFile, rightFile := files[left.index], files[right.index]
+		if leftFile.IsDir != rightFile.IsDir {
+			if leftFile.IsDir {
+				return -1
+			}
+			return 1
+		}
+		comparison := strings.Compare(left.extension, right.extension)
+		if comparison == 0 {
+			comparison = util.NaturalCompare(leftFile.Name, rightFile.Name)
+		}
+		if comparison == 0 {
+			comparison = strings.Compare(leftFile.Name, rightFile.Name)
+		}
+		if reverse {
+			comparison = -comparison
+		}
+		if comparison == 0 {
+			return cmp.Compare(left.index, right.index)
+		}
+		return comparison
+	})
+
+	// Apply the sorted index permutation in place, avoiding a second full-sized
+	// FileInfo slice for high-cardinality directories.
+	visited := make([]bool, len(files))
+	for start, key := range keys {
+		if visited[start] {
+			continue
+		}
+		if key.index == start {
+			visited[start] = true
+			continue
+		}
+		original := files[start]
+		current := start
+		for {
+			visited[current] = true
+			next := keys[current].index
+			if next == start {
+				files[current] = original
+				break
+			}
+			files[current] = files[next]
+			current = next
+		}
+	}
+}
+
+func (a *App) updateFzf() {
+	if a.fzfIndex == nil {
+		a.state.FzfResults = nil
+		a.state.FzfMatchCount = 0
+		return
+	}
+	a.state.FzfResults, a.state.FzfMatchCount = a.fzfIndex.FindTop(a.state.FzfQuery, fzfResultPageSize)
 	if a.state.FzfCursor >= len(a.state.FzfResults) {
 		a.state.FzfCursor = len(a.state.FzfResults) - 1
 	}
@@ -1387,15 +2981,7 @@ func (a *App) updateMacroPlayResults() {
 	if a.state.MacroPlayQuery == "" {
 		a.state.MacroPlayResults = names
 	} else {
-		// Just a simple fuzzy search or substring match
-		var filtered []string
-		q := strings.ToLower(a.state.MacroPlayQuery)
-		for _, name := range names {
-			if strings.Contains(strings.ToLower(name), q) {
-				filtered = append(filtered, name)
-			}
-		}
-		a.state.MacroPlayResults = filtered
+		a.state.MacroPlayResults = search.FuzzyFind(names, a.state.MacroPlayQuery)
 	}
 	if a.state.MacroPlayCursor >= len(a.state.MacroPlayResults) {
 		a.state.MacroPlayCursor = len(a.state.MacroPlayResults) - 1
@@ -1406,17 +2992,11 @@ func (a *App) updateMacroPlayResults() {
 }
 
 func filterList(items []string, query string) []string {
-	query = strings.ToLower(strings.TrimSpace(query))
+	query = strings.TrimSpace(query)
 	if query == "" {
 		return append([]string(nil), items...)
 	}
-	filtered := make([]string, 0, len(items))
-	for _, item := range items {
-		if strings.Contains(strings.ToLower(item), query) {
-			filtered = append(filtered, item)
-		}
-	}
-	return filtered
+	return search.FuzzyFind(items, query)
 }
 
 func indexOfString(items []string, value string) int {
@@ -1447,87 +3027,133 @@ func (a *App) openMounts() tea.Cmd {
 	return nil
 }
 
-func (a *App) saveFavourites() {
+func (a *App) saveFavourites() error {
 	if !a.configWritable || a.configPath == "" {
-		return
+		return fmt.Errorf("config persistence is disabled")
 	}
-	configPath := a.configPath
-	if configPath == "" {
-		configPath = "config/default.json"
-	}
-
-	cfg, err := config.Load(configPath)
-	if err != nil {
-		cfg = &config.Config{
-			ShowPreviewText: a.state.ShowPreviewText,
-		}
-	}
-	cfg.ShowPreviewText = a.state.ShowPreviewText
-	cfg.Favourites = a.state.Favourites
-	_ = cfg.SaveSettings(configPath)
+	return config.SaveFavourites(a.configPath, a.state.Favourites)
 }
 
 func (a *App) doPaste(action string) tea.Cmd {
-	a.state.Mode = models.ModeNormal
-	a.lastPasteAction = action
-	a.lastFileAction = func() tea.Cmd { return a.doPaste(action) }
-	items := make([]jobItem, 0, len(a.state.Staged))
-	for src := range a.state.Staged {
-		dest := filepath.Join(a.state.Cwd, filepath.Base(src))
-		if src == dest {
-			continue
-		}
-		items = append(items, jobItem{src: src, dst: dest})
-	}
-
-	if len(items) == 0 {
-		a.state.Message = "Nothing to paste"
+	if a.state.CheckingOverwrites || a.state.PlanningPaste {
+		a.state.Message = "Paste operation already in progress"
 		return nil
 	}
-	start := func() tea.Cmd {
-		if a.extensions == nil {
-			job, cmd := startJobWithTargets(action, items, fileOpOptionsFromConfig(a.fileOps))
-			if job == nil || cmd == nil {
-				a.state.Message = "Nothing to paste"
-				return nil
-			}
-			a.state.Jobs = append(a.state.Jobs, job)
-			a.state.Staged = make(map[string]bool)
-			return cmd
-		}
-		payload := map[string]any{"event": "before-copy", "cwd": a.state.Cwd, "action": action, "item_count": len(items)}
-		return a.extensions.requestBeforeCopy(action, items, fileOpOptionsFromConfig(a.fileOps), payload)
+	a.state.Mode = models.ModeNormal
+	cwd := a.state.Cwd
+	a.setPasteAction(action)
+	a.lastFileAction = func() tea.Cmd { return a.doPaste(action) }
+	opts := fileOpOptionsFromConfig(a.fileOps)
+	opts.FromPaste = true
+	staged := make(map[string]bool, len(a.state.Staged))
+	for source, selected := range a.state.Staged {
+		staged[source] = selected
 	}
-	return a.confirmOverwrite(action, items, fileOpOptionsFromConfig(a.fileOps), start)
+	a.pastePlanSequence++
+	sequence := a.pastePlanSequence
+	ctx, cancel := context.WithCancel(context.Background())
+	a.pastePlanCancel = cancel
+	a.state.PlanningPaste = true
+	return func() tea.Msg {
+		items, renamed, err := planPasteItemsContext(ctx, action, cwd, staged)
+		return pastePlanMsg{Sequence: sequence, Action: action, Cwd: cwd, Items: items, Renamed: renamed, Opts: opts, Err: err}
+	}
+}
+
+func (a *App) setPasteAction(action string) {
+	if action != "move" {
+		action = "copy"
+	}
+	a.lastPasteAction = action
+	a.state.StagedAction = action
+}
+
+func (a *App) startPasteItems(action, cwd string, items []jobItem, opts FileOpOptions) tea.Cmd {
+	opts.FromPaste = true
+	start := func() tea.Cmd {
+		if a.extensions != nil {
+			payload := map[string]any{"event": "before-copy", "cwd": cwd, "action": action, "item_count": len(items)}
+			return a.extensions.requestBeforeCopy(action, items, opts, payload)
+		}
+		job, cmd := startJobWithTargets(action, items, opts)
+		if job == nil || cmd == nil {
+			a.state.Message = "Nothing to paste"
+			return nil
+		}
+		job.StagedSources = stagedSourcesForJob(a, items)
+		captureJobPathState(job, a)
+		a.state.Jobs = append(a.state.Jobs, job)
+		for _, item := range items {
+			delete(a.state.Staged, item.src)
+		}
+		return cmd
+	}
+	return a.confirmOverwrite(action, items, opts, start)
 }
 
 func (a *App) confirmOverwrite(action string, items []jobItem, opts FileOpOptions, start func() tea.Cmd) tea.Cmd {
+	a.overwriteSequence++
+	sequence := a.overwriteSequence
+	if a.overwriteCancel != nil {
+		a.overwriteCancel()
+		a.overwriteCancel = nil
+	}
 	if opts.DryRun || opts.ConflictPolicy != fs.ConflictOverwrite {
+		a.state.CheckingOverwrites = false
 		return start()
 	}
-	existing := existingTargets(items)
-	if len(existing) == 0 {
-		return start()
+	a.state.CheckingOverwrites = true
+	ctx, cancel := context.WithCancel(context.Background())
+	a.overwriteCancel = cancel
+	return func() tea.Msg {
+		existing, states, err := existingTargets(ctx, items)
+		return overwriteCheckMsg{Sequence: sequence, Action: action, Existing: existing, States: states, Items: items, Opts: opts, Err: err, Start: start}
 	}
-	prompt := fmt.Sprintf("Overwrite %d existing item(s) for %s?", len(existing), action)
-	a.setConfirmation(prompt, models.ConfirmTierLow, "", func() error {
-		a.confirmCmd = start()
-		return nil
-	})
-	return nil
 }
 
-func existingTargets(items []jobItem) []string {
+func existingTargets(ctx context.Context, items []jobItem) ([]string, map[string]os.FileInfo, error) {
 	conflicts := make([]string, 0)
+	states := make(map[string]os.FileInfo, len(items))
 	for _, item := range items {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		if item.dst == "" {
 			continue
 		}
-		if _, err := os.Lstat(item.dst); err == nil {
+		if info, err := os.Lstat(item.dst); err == nil {
 			conflicts = append(conflicts, item.dst)
+			states[item.dst] = info
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, nil, fmt.Errorf("inspect %q: %w", item.dst, err)
 		}
 	}
-	return conflicts
+	return conflicts, states, nil
+}
+
+func overwriteTargetsChanged(items []jobItem, expected map[string]os.FileInfo) (bool, error) {
+	seen := make(map[string]bool, len(items))
+	for _, item := range items {
+		if item.dst == "" || seen[item.dst] {
+			continue
+		}
+		seen[item.dst] = true
+		current, err := os.Lstat(item.dst)
+		previous, existed := expected[item.dst]
+		if errors.Is(err, os.ErrNotExist) {
+			if existed {
+				return true, nil
+			}
+			continue
+		}
+		if err != nil {
+			return false, fmt.Errorf("inspect %q: %w", item.dst, err)
+		}
+		if !existed || !os.SameFile(previous, current) || previous.Size() != current.Size() || !previous.ModTime().Equal(current.ModTime()) || previous.Mode() != current.Mode() {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (a *App) deleteSelectedToTrash() tea.Cmd {
@@ -1536,9 +3162,7 @@ func (a *App) deleteSelectedToTrash() tea.Cmd {
 	}
 	f := a.state.Files[a.state.Cursor]
 	target := filepath.Join(a.state.Cwd, f.Name)
-	a.setConfirmation(fmt.Sprintf("Move %s to trash?", filepath.Base(target)), models.ConfirmTierLow, "", func() error {
-		return fs.Delete(target)
-	})
+	a.setAsyncTrashConfirmation(fmt.Sprintf("Move %s to trash?", filepath.Base(target)), []string{target}, "Moved to trash", "Moving to trash…")
 	return nil
 }
 
@@ -1549,29 +3173,35 @@ func (a *App) startPreviewUpdate() tea.Cmd {
 
 	a.previewSeq++
 	ctx, cancel := context.WithCancel(context.Background())
+	a.previewCtx = ctx
 	a.previewCtxCancel = cancel
 
 	return a.updatePreview(ctx, a.previewSeq)
 }
 
 func (a *App) View() string {
+	var rendered string
 	if a.showKeyHelp {
-		return renderKeyHelpOverlay(a.state, a.hints, a.leaderAction)
+		rendered = renderKeyHelpOverlay(a.state, a.hints, a.leaderAction)
+	} else if a.state.ConfirmAction != "" {
+		rendered = renderConfirmationPopup(a.state)
+	} else {
+		// Render mode-specific overlays.
+		switch a.state.Mode {
+		case models.ModeCommandPalette:
+			popup := renderCommandPaletteWithMetadata(a.state, a.hints, a.commandMetadata)
+			rendered = lipgloss.Place(a.state.Width, a.state.Height, lipgloss.Center, lipgloss.Center, popup)
+		case models.ModeMacroRecord:
+			popup := renderMacroRecordingPrompt(a.state)
+			rendered = lipgloss.Place(a.state.Width, a.state.Height, lipgloss.Center, lipgloss.Center, popup)
+		case models.ModeMacroPlay:
+			popup := renderMacroPlayOverlay(a.state, a.hints)
+			rendered = lipgloss.Place(a.state.Width, a.state.Height, lipgloss.Center, lipgloss.Center, popup)
+		default:
+			rendered = renderMillerLayout(a.state, a.hints)
+		}
 	}
-
-	base := renderMillerLayout(a.state, a.hints)
-
-	// Render mode-specific overlays
-	switch a.state.Mode {
-	case models.ModeCommandPalette:
-		return lipgloss.JoinVertical(lipgloss.Top, base, renderCommandPaletteOverlay(a.state, a.hints))
-	case models.ModeMacroRecord:
-		return lipgloss.JoinVertical(lipgloss.Top, base, renderMacroRecordingPrompt(a.state))
-	case models.ModeMacroPlay:
-		return lipgloss.JoinVertical(lipgloss.Top, base, renderMacroPlayOverlay(a.state, a.hints))
-	}
-
-	return base
+	return applyConfiguredBackground(rendered, a.state.Width, a.state.Height)
 }
 
 func (a *App) goUpDir() (tea.Model, tea.Cmd) {
@@ -1579,60 +3209,9 @@ func (a *App) goUpDir() (tea.Model, tea.Cmd) {
 	if parent == a.state.Cwd {
 		return a, nil // Already at root
 	}
-	a.history = append(a.history, HistoryItem{Cwd: a.state.Cwd, Cursor: a.state.Cursor})
-	a.clearForwardHistory()
-
-	files, err := fs.ListDir(parent)
-	if err != nil {
-		return a, nil // TODO: handle error
-	}
 
 	currentDirName := filepath.Base(a.state.Cwd)
-
-	a.state.Cwd = parent
-	a.state.AllFiles = files
-	a.applySearch()
-
-	// Try to find the directory we just left in the filtered/sorted list
-	newCursor := 0
-	for i, f := range a.state.Files {
-		if f.Name == currentDirName {
-			newCursor = i
-			break
-		}
-	}
-
-	a.state.Cursor = newCursor
-	if len(a.state.Files) == 0 {
-		a.state.Cursor = 0
-	} else if a.state.Cursor >= len(a.state.Files) {
-		a.state.Cursor = len(a.state.Files) - 1
-	}
-	a.state.IsGitRepo = isGitRepo(parent)
-	a.state.GitStatus = fs.GetGitStatus(parent)
-	a.state.GitIgnored = nil
-
-	// Calculate dynamic page size
-	pageSize := a.state.Height - 8
-	if pageSize < 1 {
-		pageSize = 10 // Fallback
-	}
-
-	// Adjust offset to keep cursor in view
-	if a.state.Cursor < a.state.Offset {
-		a.state.Offset = a.state.Cursor
-	} else if a.state.Cursor >= a.state.Offset+pageSize {
-		a.state.Offset = a.state.Cursor - pageSize + 1
-	}
-	// Ensure offset is valid
-	if a.state.Offset > len(files)-pageSize {
-		a.state.Offset = len(files) - pageSize
-	}
-	if a.state.Offset < 0 {
-		a.state.Offset = 0
-	}
-
-	return a, a.triggerDebouncedPreview()
+	return a, a.loadDirectory(parent, &directoryNavigation{Target: parent, Source: a.captureHistory(), Select: currentDirName})
 }
 
 func (a *App) enterDir() (tea.Model, tea.Cmd) {
@@ -1650,40 +3229,7 @@ func (a *App) enterDir() (tea.Model, tea.Cmd) {
 	}
 
 	newPath := filepath.Join(a.state.Cwd, selected.Name)
-	files, err := fs.ListDir(newPath)
-	if err != nil {
-		return a, nil // TODO: handle error
-	}
-
-	// Push current state to history
-	a.history = append(a.history, HistoryItem{
-		Cwd:    a.state.Cwd,
-		Cursor: a.state.Cursor,
-	})
-	a.clearForwardHistory()
-
-	a.state.Cwd = newPath
-	a.state.AllFiles = files
-	a.state.Search = "" // clear search on entering a new dir
-	a.applySearch()
-	a.state.Cursor = 0
-	a.state.Offset = 0
-	a.state.IsGitRepo = isGitRepo(newPath)
-	a.state.GitStatus = fs.GetGitStatus(newPath)
-	a.state.GitIgnored = nil
-
-	if a.extensions != nil {
-		payload := map[string]any{"event": "on-enter-dir", "cwd": a.state.Cwd, "path": newPath, "name": selected.Name}
-		return a, tea.Batch(a.triggerDebouncedPreview(), a.extensions.notify("on-enter-dir", payload))
-	}
-	return a, a.triggerDebouncedPreview()
-}
-
-func isGitRepo(path string) bool {
-	cmd := exec.Command("git", "rev-parse", "--is-inside-work-tree")
-	cmd.Dir = path
-	err := cmd.Run()
-	return err == nil
+	return a, a.loadDirectory(newPath, &directoryNavigation{Target: newPath, Source: a.captureHistory(), EnterName: selected.Name})
 }
 
 func findKitten() (string, error) {
@@ -1742,66 +3288,11 @@ func (a *App) updatePreview(ctx context.Context, token int64) tea.Cmd {
 	if len(a.state.Files) > 0 && a.state.Cursor < len(a.state.Files) {
 		selectedFile = a.state.Files[a.state.Cursor].Name
 	}
-	if a.state.IsGitRepo {
-		cmds = append(cmds, fetchGitStatusCmd(a.state.Cwd, selectedFile, a.state.GitStatus, token))
-	}
+	cmds = append(cmds, fetchGitStatusCmd(ctx, a.state.Cwd, selectedFile, a.state.GitStatus, token))
 
-	width := a.state.Width
-	height := a.state.Height
-	if width < 30 {
-		width = 30
-	}
-	if height < 10 {
-		height = 10
-	}
+	geometry := calculateMillerGeometry(a.state)
 
-	minOuterWidth := 10
-	parentOuterWidth := width * 20 / 100
-	previewOuterWidth := width * 30 / 100
-	if parentOuterWidth < minOuterWidth {
-		parentOuterWidth = minOuterWidth
-	}
-	if previewOuterWidth < minOuterWidth {
-		previewOuterWidth = minOuterWidth
-	}
-	currentOuterWidth := width - parentOuterWidth - previewOuterWidth
-	if currentOuterWidth < minOuterWidth {
-		currentOuterWidth = minOuterWidth
-		previewOuterWidth = width - parentOuterWidth - currentOuterWidth
-		if previewOuterWidth < minOuterWidth {
-			previewOuterWidth = minOuterWidth
-			parentOuterWidth = width - currentOuterWidth - previewOuterWidth
-			if parentOuterWidth < minOuterWidth {
-				parentOuterWidth = minOuterWidth
-			}
-		}
-	}
-
-	parentWidth := parentOuterWidth - 2
-	previewWidth := previewOuterWidth - 2
-	currentWidth := currentOuterWidth - 2
-	if parentWidth < 1 {
-		parentWidth = 1
-	}
-	if previewWidth < 1 {
-		previewWidth = 1
-	}
-	if currentWidth < 1 {
-		currentWidth = 1
-	}
-
-	pathRowOuterHeight := 3
-	footerHeight := 1
-	boxOuterHeight := height - pathRowOuterHeight - footerHeight
-	if boxOuterHeight < 3 {
-		boxOuterHeight = 3
-	}
-	boxHeight := boxOuterHeight - 2
-	if boxHeight < 1 {
-		boxHeight = 1
-	}
-
-	if !a.state.ShowPreview || len(a.state.Files) == 0 || a.state.Cursor >= len(a.state.Files) {
+	if !geometry.PreviewVisible || len(a.state.Files) == 0 || a.state.Cursor >= len(a.state.Files) {
 		return tea.Batch(cmds...)
 	}
 
@@ -1809,21 +3300,29 @@ func (a *App) updatePreview(ctx context.Context, token int64) tea.Cmd {
 	if file.IsDir {
 		return tea.Batch(cmds...)
 	}
-	if a.extensions != nil {
-		if providerCmd := a.extensions.previewCmd(a.state.Cwd, file.Name, token); providerCmd != nil {
-			cmds = append(cmds, providerCmd)
-			return tea.Batch(cmds...)
-		}
-	}
-
 	ext := strings.ToLower(filepath.Ext(file.Name))
 	isImage := false
 	switch ext {
 	case ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".svg":
 		isImage = true
 	}
+	if a.extensions != nil {
+		if providerCmd := a.extensions.previewCmd(ctx, a.state.Cwd, file.Name, token, a.state.ShowPreviewText); providerCmd != nil {
+			cmds = append(cmds, providerCmd)
+			return tea.Batch(cmds...)
+		}
+	}
 
-	if !isImage || file.IsDir {
+	if !isImage {
+		if !a.state.ShowPreviewText {
+			return tea.Batch(cmds...)
+		}
+		previewPath := filepath.Join(a.state.Cwd, file.Name)
+		if supportsArchivePreview(file.Name) {
+			cmds = append(cmds, archivePreviewCmd(ctx, previewPath, token))
+		} else {
+			cmds = append(cmds, textPreviewCmd(ctx, previewPath, token))
+		}
 		return tea.Batch(cmds...)
 	}
 
@@ -1832,26 +3331,29 @@ func (a *App) updatePreview(ctx context.Context, token int64) tea.Cmd {
 		if ctx.Err() != nil {
 			return nil
 		}
-		
+
 		kittenPath := getKittenPath()
 		if kittenPath != "" {
-			x := parentOuterWidth + currentOuterWidth + 1
-			y := pathRowOuterHeight + 1
-			
-			// Kitty needs space left for borders. The bounds inside the preview box:
-			w := previewWidth - 2
-			h := boxHeight
+			// Use the same layout geometry as the renderer so Kitty respects Lua
+			// column ratios, hidden chrome, and stacked narrow-terminal previews.
+			x, y := geometry.PreviewX, geometry.PreviewY
+			w, h := geometry.PreviewContentWidth, geometry.PreviewContentHeight
 			if w > 0 && h > 0 {
 				placeArg := fmt.Sprintf("%dx%d@%dx%d", w, h, x, y)
-				previewCmd := exec.CommandContext(ctx, kittenPath, "icat", "--transfer-mode=memory", "--place", placeArg, previewPath)
+				kittenCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				previewCmd := exec.CommandContext(kittenCtx, kittenPath, "icat", "--transfer-mode=memory", "--place", placeArg, previewPath)
 				previewCmd.Stdout = os.Stdout
 				if err := previewCmd.Run(); err == nil {
 					return PreviewImageMsg{Token: token}
 				}
+				if ctx.Err() != nil {
+					return nil
+				}
 			}
 		}
 
-		infoText, err := renderImagePreviewText(previewPath, previewWidth, boxHeight)
+		infoText, err := renderImagePreviewText(ctx, previewPath, geometry.PreviewWidth, geometry.PreviewBoxHeight)
 		if err != nil {
 			return PreviewErrorMsg{Token: token, Err: err}
 		}
@@ -1861,14 +3363,22 @@ func (a *App) updatePreview(ctx context.Context, token int64) tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
-func renderImagePreviewText(path string, width int, height int) (string, error) {
+func renderImagePreviewText(ctx context.Context, path string, width int, height int) (string, error) {
 	if chafaPath, err := exec.LookPath("chafa"); err == nil && chafaPath != "" {
 		sizeArg := fmt.Sprintf("%dx%d", width, height)
-		cmd := exec.Command(chafaPath, "-s", sizeArg, path)
-		out, err := cmd.Output()
-		if err == nil && len(out) > 0 {
-			return string(out), nil
+		chafaCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		cmd := exec.CommandContext(chafaCtx, chafaPath, "-s", sizeArg, path)
+		out, _, stdoutExceeded, _, runErr := runCommandBounded(cmd, maxExternalStdout, maxExternalStderr)
+		cancel()
+		if runErr == nil && !stdoutExceeded && out != "" {
+			return out, nil
 		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 
 	f, err := os.Open(path)
@@ -1916,11 +3426,10 @@ func (a *App) handleVimNormalMode(msg tea.KeyMsg, count int, pageSize int) (tea.
 			case "r", "/":
 				return a.changeDirTo("/")
 			case "R":
-				if a.state.IsGitRepo {
-					if snapshot := fs.GetGitStatusSnapshot(a.state.Cwd); snapshot.RepoRoot != "" {
-						return a.changeDirTo(snapshot.RepoRoot)
-					}
-				}
+				a.state.Message = "Finding Git root…"
+				return a, findGitRootCmd(a.state.Cwd)
+			case "f":
+				return a, a.openRecursiveFinder(false, true)
 			}
 			return a, nil
 		case "y":
@@ -1930,19 +3439,27 @@ func (a *App) handleVimNormalMode(msg tea.KeyMsg, count int, pageSize int) (tea.
 					f := a.state.Files[a.state.Cursor]
 					absPath := filepath.Join(a.state.Cwd, f.Name)
 					a.state.Staged[absPath] = true
-					a.lastPasteAction = "copy"
+					a.setPasteAction("copy")
 					a.state.Message = "Yanked (staged) " + f.Name
+				}
+			case "m":
+				if len(a.state.Files) > 0 && a.state.Cursor < len(a.state.Files) {
+					f := a.state.Files[a.state.Cursor]
+					absPath := filepath.Join(a.state.Cwd, f.Name)
+					a.state.Staged[absPath] = true
+					a.setPasteAction("move")
+					a.state.Message = "Staged for move (all staged items): " + f.Name
 				}
 			case "p":
 				if len(a.state.Files) > 0 && a.state.Cursor < len(a.state.Files) {
 					f := a.state.Files[a.state.Cursor]
-					relPath := filepath.Join(a.state.Cwd, f.Name)
-					a.state.Message = "Path: " + relPath
+					path := filepath.Join(a.state.Cwd, f.Name)
+					return a, a.copyToClipboard("path", path)
 				}
 			case "n":
 				if len(a.state.Files) > 0 && a.state.Cursor < len(a.state.Files) {
 					f := a.state.Files[a.state.Cursor]
-					a.state.Message = "Name: " + f.Name
+					return a, a.copyToClipboard("filename", f.Name)
 				}
 			}
 			return a, nil
@@ -1958,7 +3475,7 @@ func (a *App) handleVimNormalMode(msg tea.KeyMsg, count int, pageSize int) (tea.
 				if len(a.state.Files) > 0 && a.state.Cursor < len(a.state.Files) {
 					f := a.state.Files[a.state.Cursor]
 					target := filepath.Join(a.state.Cwd, f.Name)
-					a.setConfirmation(fmt.Sprintf("Permanently delete %s?", filepath.Base(target)), models.ConfirmTierHigh, "DELETE", func() error {
+					a.setAsyncFileConfirmationWithStaging(fmt.Sprintf("Permanently delete %s?", filepath.Base(target)), models.ConfirmTierHigh, "DELETE", "Permanently deleted", "Deleting permanently…", []string{target}, func() error {
 						return fs.PermanentDelete(target)
 					})
 					return a, nil
@@ -2000,6 +3517,13 @@ func (a *App) handleVimNormalMode(msg tea.KeyMsg, count int, pageSize int) (tea.
 			case "r":
 				a.state.SortReverse = !a.state.SortReverse
 				a.applySearch()
+			case "z":
+				a.state.ShowSizes = !a.state.ShowSizes
+				if a.state.ShowSizes {
+					a.state.Message = "File sizes shown"
+				} else {
+					a.state.Message = "File sizes hidden"
+				}
 			}
 			return a, a.triggerDebouncedPreview()
 		}
@@ -2008,7 +3532,7 @@ func (a *App) handleVimNormalMode(msg tea.KeyMsg, count int, pageSize int) (tea.
 	switch keyStr {
 	case "g":
 		a.state.PendingKey = "g"
-		a.state.Message = "[g] g:top h:home r:root R:git-root"
+		a.state.Message = "[g] g:top h:home r:root R:git-root f:project-find"
 		return a, nil
 	case "y":
 		a.state.PendingKey = "y"
@@ -2028,7 +3552,7 @@ func (a *App) handleVimNormalMode(msg tea.KeyMsg, count int, pageSize int) (tea.
 		return a, nil
 	case "s":
 		a.state.PendingKey = "s"
-		a.state.Message = "[s] n:name s:size m:time e:ext r:reverse"
+		a.state.Message = "[s] n:name s:size m:time e:ext r:reverse z:file-size-column"
 		return a, nil
 	case "G":
 		if len(a.state.Files) > 0 {
@@ -2106,6 +3630,10 @@ func (a *App) handleVimNormalMode(msg tea.KeyMsg, count int, pageSize int) (tea.
 			return a, a.triggerDebouncedPreview()
 		}
 	case "v", "V":
+		if len(a.state.Files) == 0 {
+			a.state.Message = "No items to select"
+			return a, nil
+		}
 		a.state.Mode = models.ModeVisual
 		a.state.VisualAnchor = a.state.Cursor
 		a.state.Message = "Visual mode: select range with j/k, space stage, y copy, d trash"
@@ -2116,38 +3644,31 @@ func (a *App) handleVimNormalMode(msg tea.KeyMsg, count int, pageSize int) (tea.
 			a.state.RenameInput = a.state.Files[a.state.Cursor].Name
 			return a, nil
 		}
-	case "P":
-		a.state.ShowPreview = !a.state.ShowPreview
-		return a, a.triggerDebouncedPreview()
 	case "n":
 		if len(a.state.Search) > 1 {
-			pattern := strings.ToLower(a.state.Search[1:])
-			for i := a.state.Cursor + 1; i < len(a.state.Files); i++ {
-				if strings.Contains(strings.ToLower(a.state.Files[i].Name), pattern) {
-					a.state.Cursor = i
-					if a.state.Cursor >= a.state.Offset+pageSize {
-						a.state.Offset = a.state.Cursor - pageSize + 1
-					}
-					return a, a.triggerDebouncedPreview()
-				}
-			}
+			return a, a.cycleFilteredSelection(count, pageSize)
 		}
 	case "N":
 		if len(a.state.Search) > 1 {
-			pattern := strings.ToLower(a.state.Search[1:])
-			for i := a.state.Cursor - 1; i >= 0; i-- {
-				if strings.Contains(strings.ToLower(a.state.Files[i].Name), pattern) {
-					a.state.Cursor = i
-					if a.state.Cursor < a.state.Offset {
-						a.state.Offset = a.state.Cursor
-					}
-					return a, a.triggerDebouncedPreview()
-				}
-			}
+			return a, a.cycleFilteredSelection(-count, pageSize)
 		}
 	}
 
 	return nil, nil
+}
+
+func (a *App) cycleFilteredSelection(steps, pageSize int) tea.Cmd {
+	if len(a.state.Files) == 0 {
+		return nil
+	}
+	length := len(a.state.Files)
+	a.state.Cursor = (a.state.Cursor + steps%length + length) % length
+	if a.state.Cursor < a.state.Offset {
+		a.state.Offset = a.state.Cursor
+	} else if a.state.Cursor >= a.state.Offset+pageSize {
+		a.state.Offset = a.state.Cursor - pageSize + 1
+	}
+	return a.triggerDebouncedPreview()
 }
 
 func (a *App) handleVimVisualMode(msg tea.KeyMsg, count int, pageSize int) (tea.Model, tea.Cmd) {
@@ -2215,9 +3736,21 @@ func (a *App) handleVimVisualMode(msg tea.KeyMsg, count int, pageSize int) (tea.
 			absPath := filepath.Join(a.state.Cwd, a.state.Files[i].Name)
 			a.state.Staged[absPath] = true
 		}
-		a.lastPasteAction = "copy"
+		a.setPasteAction("copy")
 		a.state.Mode = models.ModeNormal
 		a.state.Message = fmt.Sprintf("Yanked (staged) %d items", end-start+1)
+		return a, nil
+
+	case "m":
+		start := min(a.state.VisualAnchor, a.state.Cursor)
+		end := max(a.state.VisualAnchor, a.state.Cursor)
+		for i := start; i <= end && i < len(a.state.Files); i++ {
+			absPath := filepath.Join(a.state.Cwd, a.state.Files[i].Name)
+			a.state.Staged[absPath] = true
+		}
+		a.setPasteAction("move")
+		a.state.Mode = models.ModeNormal
+		a.state.Message = fmt.Sprintf("Staged %d items for move; p moves all staged items", end-start+1)
 		return a, nil
 
 	case "d":
@@ -2229,12 +3762,7 @@ func (a *App) handleVimVisualMode(msg tea.KeyMsg, count int, pageSize int) (tea.
 		}
 		a.state.Mode = models.ModeNormal
 		if len(targets) > 0 {
-			a.setConfirmation(fmt.Sprintf("Move %d visual selection items to trash?", len(targets)), models.ConfirmTierLow, "", func() error {
-				for _, t := range targets {
-					_ = fs.Delete(t)
-				}
-				return nil
-			})
+			a.setAsyncTrashConfirmation(fmt.Sprintf("Move %d visual selection items to trash?", len(targets)), targets, "Moved selection to trash", "Moving selection to trash…")
 			return a, nil
 		}
 	}
@@ -2247,24 +3775,30 @@ func (a *App) handleVimRenameMode(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "esc":
 		a.state.Mode = models.ModeNormal
 		a.state.RenameInput = ""
+		a.state.PendingSelect = ""
 		return a, nil
 
 	case "enter":
 		if len(a.state.Files) > 0 && a.state.Cursor < len(a.state.Files) {
 			oldName := a.state.Files[a.state.Cursor].Name
-			newName := strings.TrimSpace(a.state.RenameInput)
-			a.state.Mode = models.ModeNormal
-			a.state.RenameInput = ""
+			newName := a.state.RenameInput
 			if newName != "" && newName != oldName {
-				src := filepath.Join(a.state.Cwd, oldName)
-				err := fs.Rename(src, newName)
-				if err != nil {
-					a.state.Message = "Rename failed: " + err.Error()
-					return a, nil
-				}
-				a.state.Message = fmt.Sprintf("Renamed %s to %s", oldName, newName)
+				cwd := a.state.Cwd
+				src := filepath.Join(cwd, oldName)
+				a.state.Mode = models.ModeNormal
+				a.state.RenameInput = ""
 				a.state.PendingSelect = newName
-				return a, a.reloadDir()
+				a.state.Message = "Renaming…"
+				return a, func() tea.Msg {
+					return fileMutationMsg{
+						Action:             fmt.Sprintf("Renamed %s to %s", oldName, newName),
+						Cwd:                cwd,
+						Err:                fs.Rename(src, newName),
+						RestoreRenameInput: newName,
+						StagedFrom:         src,
+						StagedTo:           filepath.Join(cwd, newName),
+					}
+				}
 			}
 		}
 		a.state.Mode = models.ModeNormal
@@ -2272,13 +3806,13 @@ func (a *App) handleVimRenameMode(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "backspace":
 		if len(a.state.RenameInput) > 0 {
-			a.state.RenameInput = a.state.RenameInput[:len(a.state.RenameInput)-1]
+			a.state.RenameInput = removeLastRune(a.state.RenameInput)
 		}
 		return a, nil
 
 	default:
-		if len(msg.String()) == 1 {
-			a.state.RenameInput += msg.String()
+		if text, ok := typedInputText(msg); ok {
+			a.state.RenameInput += text
 		}
 		return a, nil
 	}
@@ -2286,24 +3820,16 @@ func (a *App) handleVimRenameMode(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 func (a *App) changeDirTo(target string) (tea.Model, tea.Cmd) {
 	cleanTarget := filepath.Clean(target)
-	files, err := fs.ListDir(cleanTarget)
-	if err != nil {
-		a.state.Message = err.Error()
-		return a, nil
-	}
-	a.history = append(a.history, HistoryItem{Cwd: a.state.Cwd, Cursor: a.state.Cursor})
-	a.clearForwardHistory()
-
-	a.state.Cwd = cleanTarget
-	a.state.AllFiles = files
-	a.state.Search = ""
-	a.applySearch()
-	a.state.Cursor = 0
-	a.state.Offset = 0
-	a.state.IsGitRepo = isGitRepo(cleanTarget)
-	a.state.GitStatus = fs.GetGitStatus(cleanTarget)
-	a.state.GitIgnored = nil
-
-	return a, a.triggerDebouncedPreview()
+	return a, a.loadDirectory(cleanTarget, &directoryNavigation{Target: cleanTarget, Source: a.captureHistory()})
 }
 
+func (a *App) resetGitState() {
+	a.state.IsGitRepo = false
+	a.state.GitStatus = nil
+	a.state.GitBranch = ""
+	a.state.GitConflicts = nil
+	a.state.GitIgnored = nil
+	a.state.GitRepoRoot = ""
+	a.state.GitChanges = nil
+	a.state.GitChangeCursor = 0
+}

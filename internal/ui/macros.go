@@ -5,7 +5,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
 )
 
 // Macro is a recorded sequence of commands that can be replayed.
@@ -26,6 +29,15 @@ type Workflow struct {
 	Commands    []string `json:"commands"` // Inline commands
 	CreatedAt   int64    `json:"created_at"`
 	UpdatedAt   int64    `json:"updated_at"`
+}
+
+type macroPlaybackStepMsg struct{}
+
+func (a *App) continueMacroPlayback() tea.Cmd {
+	if a == nil || len(a.macroPlayQueue) == 0 {
+		return nil
+	}
+	return func() tea.Msg { return macroPlaybackStepMsg{} }
 }
 
 // MacroStore manages persisted macros and workflows.
@@ -88,7 +100,7 @@ func (ms *MacroStore) Save() error {
 		return err
 	}
 
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
 
@@ -97,7 +109,27 @@ func (ms *MacroStore) Save() error {
 		return err
 	}
 
-	return os.WriteFile(path, data, 0644)
+	temporary, err := os.CreateTemp(filepath.Dir(path), ".ofiles-macros-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(temporary.Name())
+	if err := temporary.Chmod(0600); err != nil {
+		_ = temporary.Close()
+		return err
+	}
+	if _, err := temporary.Write(data); err != nil {
+		_ = temporary.Close()
+		return err
+	}
+	if err := temporary.Sync(); err != nil {
+		_ = temporary.Close()
+		return err
+	}
+	if err := temporary.Close(); err != nil {
+		return err
+	}
+	return os.Rename(temporary.Name(), path)
 }
 
 // RecordMacro creates a new macro or updates an existing one.
@@ -108,25 +140,34 @@ func (ms *MacroStore) RecordMacro(name string, commands []string, description st
 	if len(commands) == 0 {
 		return fmt.Errorf("macro must have at least one command")
 	}
+	previous, existed := ms.Macros[name]
 
 	now := time.Now().Unix()
 	macro := &Macro{
 		Name:        name,
-		Commands:    commands,
+		Commands:    append([]string(nil), commands...),
 		CreatedAt:   now,
 		UpdatedAt:   now,
 		Description: description,
 		UsageCount:  0,
 	}
 
-	if existing, ok := ms.Macros[name]; ok {
+	if existed {
 		// Update existing macro but keep original creation time
-		macro.CreatedAt = existing.CreatedAt
-		macro.UsageCount = existing.UsageCount
+		macro.CreatedAt = previous.CreatedAt
+		macro.UsageCount = previous.UsageCount
 	}
 
 	ms.Macros[name] = macro
-	return ms.Save()
+	if err := ms.Save(); err != nil {
+		if existed {
+			ms.Macros[name] = previous
+		} else {
+			delete(ms.Macros, name)
+		}
+		return err
+	}
+	return nil
 }
 
 // PlayMacro returns the commands in a macro to be executed.
@@ -146,11 +187,23 @@ func (ms *MacroStore) PlayMacro(name string) ([]string, error) {
 
 // DeleteMacro removes a macro.
 func (ms *MacroStore) DeleteMacro(name string) error {
-	if _, ok := ms.Macros[name]; !ok {
+	macro, ok := ms.Macros[name]
+	if !ok {
 		return fmt.Errorf("macro not found: %s", name)
 	}
+	for _, workflow := range ms.Workflows {
+		for _, referenced := range workflow.Macros {
+			if referenced == name {
+				return fmt.Errorf("macro %q is used by workflow %q", name, workflow.Name)
+			}
+		}
+	}
 	delete(ms.Macros, name)
-	return ms.Save()
+	if err := ms.Save(); err != nil {
+		ms.Macros[name] = macro
+		return err
+	}
+	return nil
 }
 
 // ListMacros returns all macro names and their descriptions.
@@ -159,6 +212,7 @@ func (ms *MacroStore) ListMacros() []*Macro {
 	for _, macro := range ms.Macros {
 		result = append(result, macro)
 	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Name < result[j].Name })
 	return result
 }
 
@@ -182,8 +236,8 @@ func (ms *MacroStore) DefineWorkflow(name, description string, macroNames, comma
 	workflow := &Workflow{
 		Name:        name,
 		Description: description,
-		Macros:      macroNames,
-		Commands:    commands,
+		Macros:      append([]string(nil), macroNames...),
+		Commands:    append([]string(nil), commands...),
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
@@ -192,8 +246,17 @@ func (ms *MacroStore) DefineWorkflow(name, description string, macroNames, comma
 		workflow.CreatedAt = existing.CreatedAt
 	}
 
+	previous, existed := ms.Workflows[name]
 	ms.Workflows[name] = workflow
-	return ms.Save()
+	if err := ms.Save(); err != nil {
+		if existed {
+			ms.Workflows[name] = previous
+		} else {
+			delete(ms.Workflows, name)
+		}
+		return err
+	}
+	return nil
 }
 
 // ExecuteWorkflow expands a workflow into its constituent commands.
@@ -207,9 +270,11 @@ func (ms *MacroStore) ExecuteWorkflow(name string) ([]string, error) {
 
 	// Add macro commands
 	for _, macroName := range workflow.Macros {
-		if macro, ok := ms.Macros[macroName]; ok {
-			result = append(result, macro.Commands...)
+		macro, ok := ms.Macros[macroName]
+		if !ok {
+			return nil, fmt.Errorf("workflow %q references missing macro %q", name, macroName)
 		}
+		result = append(result, macro.Commands...)
 	}
 
 	// Add inline commands
@@ -223,11 +288,16 @@ func (ms *MacroStore) ExecuteWorkflow(name string) ([]string, error) {
 
 // DeleteWorkflow removes a workflow.
 func (ms *MacroStore) DeleteWorkflow(name string) error {
-	if _, ok := ms.Workflows[name]; !ok {
+	workflow, ok := ms.Workflows[name]
+	if !ok {
 		return fmt.Errorf("workflow not found: %s", name)
 	}
 	delete(ms.Workflows, name)
-	return ms.Save()
+	if err := ms.Save(); err != nil {
+		ms.Workflows[name] = workflow
+		return err
+	}
+	return nil
 }
 
 // ListWorkflows returns all workflows.
@@ -236,5 +306,6 @@ func (ms *MacroStore) ListWorkflows() []*Workflow {
 	for _, workflow := range ms.Workflows {
 		result = append(result, workflow)
 	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Name < result[j].Name })
 	return result
 }

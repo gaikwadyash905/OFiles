@@ -1,8 +1,10 @@
 package ui
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -126,6 +128,12 @@ func TestVimVisualMode(t *testing.T) {
 	if app.state.Cursor != 1 {
 		t.Errorf("expected Cursor 1, got %d", app.state.Cursor)
 	}
+	if got := visualSelectionCount(app.state); got != 2 {
+		t.Fatalf("visual selection status count = %d, want 2", got)
+	}
+	if got := renderMillerLayout(app.state, DefaultKeyHints()); !strings.Contains(got, "VISUAL: 2 selected") {
+		t.Fatalf("visual selection count is missing from status: %q", got)
+	}
 
 	// Stage range with space
 	app = sendKey(app, " ")
@@ -138,6 +146,75 @@ func TestVimVisualMode(t *testing.T) {
 	path1 := filepath.Join(dir, app.state.Files[1].Name)
 	if !app.state.Staged[path0] || !app.state.Staged[path1] {
 		t.Errorf("expected items in visual range to be staged")
+	}
+}
+
+func TestYankMoveStagesSelectionForMove(t *testing.T) {
+	app, dir := createTestApp(t)
+	selectedIndex := -1
+	for index, file := range app.state.Files {
+		if file.Name == "alpha.txt" {
+			selectedIndex = index
+			break
+		}
+	}
+	if selectedIndex < 0 {
+		t.Fatal("alpha.txt not found")
+	}
+	app.state.Cursor = selectedIndex
+	app = sendKey(app, "y")
+	app = sendKey(app, "m")
+	source := filepath.Join(dir, "alpha.txt")
+	if !app.state.Staged[source] || app.lastPasteAction != "move" {
+		t.Fatalf("ym did not stage for move: staged=%v action=%q", app.state.Staged[source], app.lastPasteAction)
+	}
+	if view := renderMillerLayout(app.state, DefaultKeyHints()); !strings.Contains(view, "MOVE: 1 staged") || !strings.Contains(view, ">alpha.txt") {
+		t.Fatalf("move staging is not visible in the list and status: %q", view)
+	}
+
+	destination := filepath.Join(dir, "destination")
+	if err := os.Mkdir(destination, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	app.state.Cwd = destination
+	model, cmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("p")})
+	app = model.(*App)
+	jobCmd := completePastePlan(t, app, cmd)
+	waitForPasteJob(t, jobCmd)
+	if _, err := os.Stat(source); !os.IsNotExist(err) {
+		t.Fatalf("move paste left the source in place: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(destination, "alpha.txt")); err != nil || string(got) != "alpha content" {
+		t.Fatalf("move paste destination: got %q, %v", got, err)
+	}
+}
+
+func TestVisualRangeMoveStagesForMove(t *testing.T) {
+	app, dir := createTestApp(t)
+	app = sendKey(app, "v")
+	app = sendKey(app, "j")
+	app = sendKey(app, "m")
+	if app.state.Mode != models.ModeNormal || app.lastPasteAction != "move" {
+		t.Fatalf("visual move state: mode=%v action=%q", app.state.Mode, app.lastPasteAction)
+	}
+	if view := renderMillerLayout(app.state, DefaultKeyHints()); !strings.Contains(view, "MOVE: 2 staged") {
+		t.Fatalf("visual move action is not visible in status: %q", view)
+	}
+	for _, index := range []int{0, 1} {
+		path := filepath.Join(dir, app.state.Files[index].Name)
+		if !app.state.Staged[path] {
+			t.Errorf("visual move did not stage %s", path)
+		}
+	}
+}
+
+func TestVisualModeDoesNotStartInEmptyDirectory(t *testing.T) {
+	app, _ := createTestApp(t)
+	app.state.Files = nil
+	app.state.AllFiles = nil
+	app = sendKey(app, "v")
+	if app.state.Mode != models.ModeNormal || app.state.Message != "No items to select" {
+		t.Fatalf("visual mode in an empty directory: mode=%v message=%q", app.state.Mode, app.state.Message)
 	}
 }
 
@@ -163,11 +240,15 @@ func TestVimInlineRename(t *testing.T) {
 
 	// Modify input to alpha_renamed.txt
 	app.state.RenameInput = "alpha_renamed.txt"
-	app = sendKey(app, "enter")
+	_, cmd := app.Update(tea.KeyMsg{Type: tea.KeyEnter})
 
 	if app.state.Mode != models.ModeNormal {
 		t.Errorf("expected ModeNormal after rename confirm, got %v", app.state.Mode)
 	}
+	if cmd == nil {
+		t.Fatal("rename did not start in the background")
+	}
+	app.Update(cmd())
 
 	// Verify file was renamed on disk
 	if _, err := os.Stat(filepath.Join(dir, "alpha_renamed.txt")); os.IsNotExist(err) {
@@ -220,6 +301,16 @@ func TestVimPendingSequences(t *testing.T) {
 	if app.state.SortMode != "name" {
 		t.Errorf("expected SortMode name, got %q", app.state.SortMode)
 	}
+	app = sendKey(app, "s")
+	app = sendKey(app, "z")
+	if !app.state.ShowSizes {
+		t.Fatal("sz should show the inline file-size column")
+	}
+	app = sendKey(app, "s")
+	app = sendKey(app, "z")
+	if app.state.ShowSizes {
+		t.Fatal("repeating sz should hide the inline file-size column")
+	}
 }
 
 func TestVimCommandAliases(t *testing.T) {
@@ -244,6 +335,17 @@ func TestVimCommandAliases(t *testing.T) {
 	if !app.state.ShowHidden {
 		t.Errorf("expected ShowHidden true after :set hidden")
 	}
+	app.state.ShowPreviewText = true
+	model, cmd := app.runCommand(":set nopreviewtext")
+	app = model.(*App)
+	if app.state.ShowPreviewText || cmd == nil {
+		t.Fatal("nopreviewtext did not disable text previews and refresh the preview")
+	}
+	model, cmd = app.runCommand(":set previewtext")
+	app = model.(*App)
+	if !app.state.ShowPreviewText || cmd == nil {
+		t.Fatal("previewtext did not enable text previews and refresh the preview")
+	}
 }
 
 func TestYNConfirmation(t *testing.T) {
@@ -258,13 +360,20 @@ func TestYNConfirmation(t *testing.T) {
 		t.Fatalf("expected ConfirmAction to be set")
 	}
 
-	// Press y to confirm
+	// High-risk confirmation requires the exact phrase, not a single key.
 	app = sendKey(app, "y")
-	if !deleted {
-		t.Errorf("expected destructor to run on 'y' keypress")
+	if deleted || app.state.ConfirmAction == "" {
+		t.Fatalf("single-key confirmation bypassed required phrase")
 	}
-	if app.state.ConfirmAction != "" {
-		t.Errorf("expected ConfirmAction to be cleared after confirmation")
+	model, _ := app.Update(tea.KeyMsg{Type: tea.KeyBackspace})
+	app = model.(*App)
+	for _, key := range []string{"D", "E", "L", "E", "T", "E"} {
+		app = sendKey(app, key)
+	}
+	model, _ = app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	app = model.(*App)
+	if !deleted || app.state.ConfirmAction != "" {
+		t.Errorf("exact phrase did not confirm action")
 	}
 }
 
@@ -284,7 +393,7 @@ func TestImagePreviewText(t *testing.T) {
 		t.Fatalf("failed creating test png: %v", err)
 	}
 
-	previewText, err := renderImagePreviewText(imgPath, 40, 20)
+	previewText, err := renderImagePreviewText(context.Background(), imgPath, 40, 20)
 	if err != nil {
 		t.Fatalf("renderImagePreviewText failed: %v", err)
 	}

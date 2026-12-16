@@ -1,6 +1,10 @@
 package ui
 
 import (
+	"math"
+	"strconv"
+	"strings"
+
 	"github.com/charmbracelet/lipgloss"
 	"github.com/gaikwadyash905/OFiles/internal/config"
 )
@@ -18,16 +22,18 @@ var (
 	defaultColorRed     = "#ff5555"
 	defaultColorYellow  = "#f1fa8c"
 	// Primary colors
-	colorBg      = defaultColorBg
-	colorFg      = defaultColorFg
-	colorComment = defaultColorComment
-	colorCyan    = defaultColorCyan
-	colorGreen   = defaultColorGreen
-	colorOrange  = defaultColorOrange
-	colorPink    = defaultColorPink
-	colorPurple  = defaultColorPurple
-	colorRed     = defaultColorRed
-	colorYellow  = defaultColorYellow
+	colorBg              = defaultColorBg
+	colorFg              = defaultColorFg
+	colorComment         = defaultColorComment
+	colorCyan            = defaultColorCyan
+	colorGreen           = defaultColorGreen
+	colorOrange          = defaultColorOrange
+	colorPink            = defaultColorPink
+	colorPurple          = defaultColorPurple
+	colorRed             = defaultColorRed
+	colorYellow          = defaultColorYellow
+	configuredBackground string
+	configuredBorder     = lipgloss.RoundedBorder()
 
 	// UI colors
 	defaultSubtleLight    = "#D9DCCF"
@@ -48,12 +54,12 @@ var (
 
 	// Git status colors
 	defaultColorGitModified  = "#f1fa8c"
-	defaultColorGitUntracked = "#50fa7b"
+	defaultColorGitUntracked = "#8be9fd"
 	defaultColorGitAdded     = "#50fa7b"
 	defaultColorGitDeleted   = "#ff5555"
 	defaultColorGitIgnored   = "#6272a4"
 	defaultColorGitSymlink   = "#8be9fd"
-	defaultColorGitStaged    = "#50fa7b"
+	defaultColorGitStaged    = "#bd93f9"
 	colorGitModified         = lipgloss.Color(defaultColorGitModified)
 	colorGitUntracked        = lipgloss.Color(defaultColorGitUntracked)
 	colorGitAdded            = lipgloss.Color(defaultColorGitAdded)
@@ -67,8 +73,8 @@ var (
 var (
 	// Border and container styles
 	borderStyle        = lipgloss.NewStyle().Foreground(subtle)
-	activeBorder       = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(highlight)
-	normalBorder       = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(subtle)
+	activeBorder       = lipgloss.NewStyle().Border(configuredBorder).BorderForeground(highlight)
+	normalBorder       = lipgloss.NewStyle().Border(configuredBorder).BorderForeground(subtle)
 	cellStyle          = lipgloss.NewStyle().Padding(0, 1).Foreground(text)
 	pathStyle          = lipgloss.NewStyle().Bold(true).Foreground(highlight)
 	titleStyle         = lipgloss.NewStyle().Bold(true).Foreground(highlight)
@@ -87,6 +93,7 @@ var (
 
 func ApplyThemePack(pack config.ThemePackConfig) {
 	colorBg = fallbackString(pack.Background, defaultColorBg)
+	configuredBackground = pack.Background
 	colorFg = fallbackString(pack.Foreground, defaultColorFg)
 	colorComment = fallbackString(pack.Comment, defaultColorComment)
 	colorCyan = fallbackString(pack.Cyan, defaultColorCyan)
@@ -97,27 +104,85 @@ func ApplyThemePack(pack config.ThemePackConfig) {
 	colorRed = fallbackString(pack.Red, defaultColorRed)
 	colorYellow = fallbackString(pack.Yellow, defaultColorYellow)
 
-	subtle = lipgloss.AdaptiveColor{Light: fallbackString(pack.SubtleLight, defaultSubtleLight), Dark: fallbackString(pack.SubtleDark, defaultSubtleDark)}
-	highlight = lipgloss.AdaptiveColor{Light: fallbackString(pack.HighlightLight, defaultHighlightLight), Dark: fallbackString(pack.HighlightDark, defaultHighlightDark)}
+	subtle = lipgloss.AdaptiveColor{Light: fallbackString(pack.SubtleLight, fallbackString(pack.Comment, defaultSubtleLight)), Dark: fallbackString(pack.SubtleDark, fallbackString(pack.Comment, defaultSubtleDark))}
+	highlight = lipgloss.AdaptiveColor{Light: fallbackString(pack.HighlightLight, fallbackString(pack.Purple, fallbackString(pack.Pink, defaultHighlightLight))), Dark: fallbackString(pack.HighlightDark, fallbackString(pack.Purple, fallbackString(pack.Pink, defaultHighlightDark)))}
 	selectionBg = lipgloss.AdaptiveColor{Light: fallbackString(pack.SelectionLight, defaultSelectionLight), Dark: fallbackString(pack.SelectionDark, defaultSelectionDark)}
-	special = lipgloss.AdaptiveColor{Light: fallbackString(pack.SpecialLight, defaultSpecialLight), Dark: fallbackString(pack.SpecialDark, defaultSpecialDark)}
-	text = lipgloss.AdaptiveColor{Light: fallbackString(pack.TextLight, defaultTextLight), Dark: fallbackString(pack.TextDark, defaultTextDark)}
+	special = lipgloss.AdaptiveColor{Light: fallbackString(pack.SpecialLight, fallbackString(pack.Cyan, defaultSpecialLight)), Dark: fallbackString(pack.SpecialDark, fallbackString(pack.Cyan, defaultSpecialDark))}
+	text = lipgloss.AdaptiveColor{
+		Light: fallbackString(pack.TextLight, fallbackString(pack.Foreground, defaultTextLight)),
+		Dark:  fallbackString(pack.TextDark, fallbackString(pack.Foreground, defaultTextDark)),
+	}
 
-	colorGitModified = lipgloss.Color(fallbackString(pack.GitModified, defaultColorGitModified))
-	colorGitUntracked = lipgloss.Color(fallbackString(pack.GitUntracked, defaultColorGitUntracked))
-	colorGitAdded = lipgloss.Color(fallbackString(pack.GitAdded, defaultColorGitAdded))
-	colorGitDeleted = lipgloss.Color(fallbackString(pack.GitDeleted, defaultColorGitDeleted))
-	colorGitIgnored = lipgloss.Color(fallbackString(pack.GitIgnored, defaultColorGitIgnored))
-	colorGitSymlink = lipgloss.Color(fallbackString(pack.GitSymlink, defaultColorGitSymlink))
-	colorGitStaged = lipgloss.Color(fallbackString(pack.GitStaged, defaultColorGitStaged))
+	colorGitModified = lipgloss.Color(fallbackString(pack.GitModified, fallbackString(pack.Yellow, defaultColorGitModified)))
+	colorGitUntracked = lipgloss.Color(fallbackString(pack.GitUntracked, fallbackString(pack.Green, defaultColorGitUntracked)))
+	colorGitAdded = lipgloss.Color(fallbackString(pack.GitAdded, fallbackString(pack.Green, defaultColorGitAdded)))
+	colorGitDeleted = lipgloss.Color(fallbackString(pack.GitDeleted, fallbackString(pack.Red, defaultColorGitDeleted)))
+	colorGitIgnored = lipgloss.Color(fallbackString(pack.GitIgnored, fallbackString(pack.Comment, defaultColorGitIgnored)))
+	colorGitSymlink = lipgloss.Color(fallbackString(pack.GitSymlink, fallbackString(pack.Cyan, defaultColorGitSymlink)))
+	colorGitStaged = lipgloss.Color(fallbackString(pack.GitStaged, fallbackString(pack.Purple, defaultColorGitStaged)))
 
+	rebuildStyles()
+}
+
+// promptBadgeForeground selects a legible label color independently for the
+// light and dark accent colors. This keeps COMMAND and SEARCH visible even
+// when a user theme pairs its highlight with the same color as the app canvas.
+func promptBadgeForeground() lipgloss.AdaptiveColor {
+	return contrastingAdaptiveForeground(highlight)
+}
+
+func contrastingAdaptiveForeground(background lipgloss.AdaptiveColor) lipgloss.AdaptiveColor {
+	return lipgloss.AdaptiveColor{
+		Light: contrastingForeground(background.Light),
+		Dark:  contrastingForeground(background.Dark),
+	}
+}
+
+func contrastingForeground(background string) string {
+	background = strings.TrimPrefix(background, "#")
+	if len(background) != 6 {
+		return colorFg
+	}
+	channels := [3]float64{}
+	for index := range channels {
+		channel, err := strconv.ParseUint(background[index*2:index*2+2], 16, 8)
+		if err != nil {
+			return colorFg
+		}
+		value := float64(channel) / 255
+		if value <= 0.04045 {
+			channels[index] = value / 12.92
+		} else {
+			channels[index] = math.Pow((value+0.055)/1.055, 2.4)
+		}
+	}
+	luminance := 0.2126*channels[0] + 0.7152*channels[1] + 0.0722*channels[2]
+	if luminance > 0.179 {
+		return "#000000"
+	}
+	return "#ffffff"
+}
+
+func ApplyBorderStyle(name string) {
+	switch name {
+	case "normal":
+		configuredBorder = lipgloss.NormalBorder()
+	case "thick":
+		configuredBorder = lipgloss.ThickBorder()
+	case "double":
+		configuredBorder = lipgloss.DoubleBorder()
+	case "ascii":
+		configuredBorder = lipgloss.ASCIIBorder()
+	default:
+		configuredBorder = lipgloss.RoundedBorder()
+	}
 	rebuildStyles()
 }
 
 func rebuildStyles() {
 	borderStyle = lipgloss.NewStyle().Foreground(subtle)
-	activeBorder = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(highlight)
-	normalBorder = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(subtle)
+	activeBorder = lipgloss.NewStyle().Border(configuredBorder).BorderForeground(highlight)
+	normalBorder = lipgloss.NewStyle().Border(configuredBorder).BorderForeground(subtle)
 	cellStyle = lipgloss.NewStyle().Padding(0, 1).Foreground(text)
 	pathStyle = lipgloss.NewStyle().Bold(true).Foreground(highlight)
 	titleStyle = lipgloss.NewStyle().Bold(true).Foreground(highlight)
@@ -130,8 +195,15 @@ func rebuildStyles() {
 	gitSymlinkStyle = lipgloss.NewStyle().Foreground(colorGitSymlink)
 	gitStagedStyle = lipgloss.NewStyle().Foreground(colorGitStaged).Bold(true)
 	progressBarStyle = lipgloss.NewStyle().Foreground(highlight)
-	statusStyle = lipgloss.NewStyle()
-	modeIndicatorStyle = lipgloss.NewStyle()
+	statusStyle = lipgloss.NewStyle().Foreground(lipgloss.Color(colorComment))
+	modeIndicatorStyle = lipgloss.NewStyle().Foreground(highlight).Bold(true)
+}
+
+func applyConfiguredBackground(rendered string, width, height int) string {
+	if configuredBackground == "" || width <= 0 || height <= 0 {
+		return rendered
+	}
+	return lipgloss.NewStyle().Width(width).Height(height).Background(lipgloss.Color(configuredBackground)).Render(rendered)
 }
 
 func fallbackString(value, fallback string) string {
@@ -184,4 +256,3 @@ func ApplyUIScale(scale int) {
 	}
 	SetIconRasterSize(desired)
 }
-

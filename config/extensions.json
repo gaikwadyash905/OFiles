@@ -1,5 +1,6 @@
 {
   "hooks": [],
   "preview_providers": [],
+  "openers": [],
   "hook_timeout_ms": 3000
 }

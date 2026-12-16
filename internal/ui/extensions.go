@@ -9,12 +9,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/gaikwadyash905/OFiles/internal/config"
+	"github.com/gaikwadyash905/OFiles/internal/util"
 )
 
 type ExtensionHookResultMsg struct {
@@ -25,13 +26,43 @@ type ExtensionHookResultMsg struct {
 	Err     error
 	Items   []jobItem
 	Opts    FileOpOptions
+	RetryOf string
 }
 
 type extensionSurface struct {
 	hooks            []config.HookConfig
 	previewProviders []config.PreviewProviderConfig
+	openers          []config.OpenerConfig
 	hookTimeout      time.Duration
 	previewTimeout   time.Duration
+}
+
+const (
+	maxExternalStdout   = 1 << 20
+	maxExternalStderr   = 64 << 10
+	maxInlinePayloadEnv = 32 << 10
+)
+
+var errExternalOutputLimit = errors.New("external command output exceeded the capture limit")
+
+type cappedBuffer struct {
+	buffer   bytes.Buffer
+	limit    int
+	exceeded bool
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	remaining := b.limit - b.buffer.Len()
+	if remaining < 0 {
+		remaining = 0
+	}
+	if remaining > 0 {
+		_, _ = b.buffer.Write(p[:min(len(p), remaining)])
+	}
+	if len(p) > remaining {
+		b.exceeded = true
+	}
+	return len(p), nil
 }
 
 func newExtensionSurface(cfg *config.Config) *extensionSurface {
@@ -41,6 +72,7 @@ func newExtensionSurface(cfg *config.Config) *extensionSurface {
 	return &extensionSurface{
 		hooks:            append([]config.HookConfig(nil), cfg.Hooks...),
 		previewProviders: append([]config.PreviewProviderConfig(nil), cfg.PreviewProviders...),
+		openers:          append([]config.OpenerConfig(nil), cfg.Openers...),
 		hookTimeout:      timeoutFromMS(cfg.HookTimeoutMS, 2*time.Second),
 		previewTimeout:   2 * time.Second,
 	}
@@ -67,6 +99,7 @@ func (s *extensionSurface) notify(event string, payload map[string]any) tea.Cmd 
 }
 
 func (s *extensionSurface) requestBeforeCopy(action string, items []jobItem, opts FileOpOptions, payload map[string]any) tea.Cmd {
+	retryOf, _ := payload["retry_of"].(string)
 	payloadCopy := make(map[string]any, len(payload)+3)
 	for key, value := range payload {
 		payloadCopy[key] = value
@@ -83,19 +116,30 @@ func (s *extensionSurface) requestBeforeCopy(action string, items []jobItem, opt
 	}
 	return func() tea.Msg {
 		allowed, message, err := s.runHookSequence("before-copy", payloadCopy)
-		return ExtensionHookResultMsg{Event: "before-copy", Action: action, Allowed: allowed, Message: message, Err: err, Items: append([]jobItem(nil), items...), Opts: opts}
+		return ExtensionHookResultMsg{Event: "before-copy", Action: action, Allowed: allowed, Message: message, Err: err, Items: append([]jobItem(nil), items...), Opts: opts, RetryOf: retryOf}
 	}
 }
 
-func (s *extensionSurface) previewCmd(cwd, name string, token int64) tea.Cmd {
+func (s *extensionSurface) previewCmd(parent context.Context, cwd, name string, token int64, allowBuiltinText ...bool) tea.Cmd {
 	provider := s.findPreviewProvider(name)
 	if provider == nil {
 		return nil
 	}
+	if len(allowBuiltinText) > 0 && !allowBuiltinText[0] && provider.Name == "builtin-text" {
+		return nil
+	}
 	return func() tea.Msg {
 		path := filepath.Join(cwd, name)
-		preview, err := s.renderPreview(provider, cwd, name, path)
+		preview, err := s.renderPreview(parent, provider, cwd, name, path)
+		if parent != nil && parent.Err() != nil {
+			return nil
+		}
 		if err != nil {
+			if provider.Name != "builtin-text" && (len(allowBuiltinText) == 0 || allowBuiltinText[0]) && isPreviewableTextName(name) {
+				if fallback, fallbackErr := builtinTextPreview(path); fallbackErr == nil {
+					return PreviewDiffMsg{Token: token, Diff: fallback}
+				}
+			}
 			return PreviewErrorMsg{Token: token, Err: err}
 		}
 		return PreviewDiffMsg{Token: token, Diff: preview}
@@ -140,7 +184,7 @@ func providerMatches(provider *config.PreviewProviderConfig, lowerName, ext stri
 	return false
 }
 
-func (s *extensionSurface) renderPreview(provider *config.PreviewProviderConfig, cwd, name, path string) (string, error) {
+func (s *extensionSurface) renderPreview(parent context.Context, provider *config.PreviewProviderConfig, cwd, name, path string) (string, error) {
 	if provider == nil {
 		return "", errors.New("missing preview provider")
 	}
@@ -149,7 +193,10 @@ func (s *extensionSurface) renderPreview(provider *config.PreviewProviderConfig,
 	}
 
 	timeout := timeoutFromMS(provider.TimeoutMS, s.previewTimeout)
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
 	payload := map[string]any{
@@ -236,7 +283,19 @@ func (s *extensionSurface) runHook(event string, hook config.HookConfig, payload
 	timeout := timeoutFromMS(hook.TimeoutMS, s.hookTimeout)
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	response, stderr, err := runExternalPayload(ctx, command, payload)
+	workingDir := ""
+	if strings.TrimSpace(hook.WorkingDir) != "" {
+		base, _ := payload["cwd"].(string)
+		if base == "" {
+			base, _ = os.Getwd()
+		}
+		resolvedDir, err := util.ResolvePathLexical(hook.WorkingDir, base)
+		if err != nil {
+			return hookResponse{}, fmt.Errorf("resolve hook working directory: %w", err)
+		}
+		workingDir = resolvedDir
+	}
+	response, stderr, err := runExternalPayloadInDir(ctx, command, payload, workingDir)
 	if err != nil {
 		if strings.TrimSpace(stderr) != "" {
 			return hookResponse{}, fmt.Errorf("hook %s failed: %w: %s", event, err, strings.TrimSpace(stderr))
@@ -266,68 +325,100 @@ func (s *extensionSurface) runHook(event string, hook config.HookConfig, payload
 }
 
 func runExternalPayload(ctx context.Context, command string, payload map[string]any) (string, string, error) {
-	cmd := exec.CommandContext(ctx, "sh", "-c", command)
+	return runExternalPayloadInDir(ctx, command, payload, "")
+}
+
+func runExternalPayloadInDir(ctx context.Context, command string, payload map[string]any, workingDir string) (string, string, error) {
+	cmd := newShellCommandContext(ctx, command)
+	cmd.Dir = workingDir
+	configureCommandCancellation(cmd)
 	input, err := json.Marshal(payload)
 	if err != nil {
 		return "", "", err
 	}
 	cmd.Stdin = bytes.NewReader(input)
-	cmd.Env = append(os.Environ(),
-		fmt.Sprintf("OFILES_PAYLOAD=%s", string(input)),
-	)
+	cmd.Env = os.Environ()
+	if len(input) <= maxInlinePayloadEnv {
+		cmd.Env = setCommandEnv(cmd.Env, "OFILES_PAYLOAD", string(input))
+	} else {
+		cmd.Env = unsetCommandEnv(cmd.Env, "OFILES_PAYLOAD")
+	}
 	if cwd, ok := payload["cwd"].(string); ok {
-		cmd.Env = append(cmd.Env, fmt.Sprintf("OFILES_CWD=%s", cwd))
+		cmd.Env = setCommandEnv(cmd.Env, "OFILES_CWD", cwd)
 	}
 	if name, ok := payload["name"].(string); ok {
-		cmd.Env = append(cmd.Env, fmt.Sprintf("OFILES_NAME=%s", name))
+		cmd.Env = setCommandEnv(cmd.Env, "OFILES_NAME", name)
 	}
 	if path, ok := payload["path"].(string); ok {
-		cmd.Env = append(cmd.Env, fmt.Sprintf("OFILES_PATH=%s", path))
+		cmd.Env = setCommandEnv(cmd.Env, "OFILES_PATH", path)
 	}
-	var stdout bytes.Buffer
-	var stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err = cmd.Run()
-	return stdout.String(), stderr.String(), err
+	stdout, stderr, stdoutExceeded, stderrExceeded, err := runCommandBounded(cmd, maxExternalStdout, maxExternalStderr)
+	if stdoutExceeded || stderrExceeded {
+		return stdout, stderr, errExternalOutputLimit
+	}
+	return stdout, stderr, err
+}
+
+func setCommandEnv(environment []string, key, value string) []string {
+	updated := unsetCommandEnv(environment, key)
+	return append(updated, key+"="+value)
+}
+
+func unsetCommandEnv(environment []string, key string) []string {
+	prefix := key + "="
+	updated := make([]string, 0, len(environment))
+	for _, entry := range environment {
+		matches := strings.HasPrefix(entry, prefix)
+		if runtime.GOOS == "windows" && len(entry) >= len(prefix) {
+			matches = strings.EqualFold(entry[:len(prefix)], prefix)
+		}
+		if !matches {
+			updated = append(updated, entry)
+		}
+	}
+	return updated
+}
+
+func runCommandBounded(cmd *exec.Cmd, stdoutLimit, stderrLimit int) (string, string, bool, bool, error) {
+	stdout := &cappedBuffer{limit: max(0, stdoutLimit)}
+	stderr := &cappedBuffer{limit: max(0, stderrLimit)}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	err := cmd.Run()
+	return stdout.buffer.String(), stderr.buffer.String(), stdout.exceeded, stderr.exceeded, err
 }
 
 func builtinTextPreview(path string) (string, error) {
-	info, err := os.Stat(path)
+	text, err := readTextPreview(path)
 	if err != nil {
 		return "", err
 	}
-	if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("not a regular file: %s", path)
+	if strings.HasPrefix(text, "Binary file ·") || strings.HasPrefix(text, "Preview unavailable") {
+		return text, nil
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "", err
-	}
-	if !looksTextual(data) {
-		return fmt.Sprintf("binary file: %s\nsize: %d bytes", filepath.Base(path), info.Size()), nil
-	}
-	lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+	lines := strings.Split(text, "\n")
 	if len(lines) > 120 {
-		lines = append(lines[:120], "[preview truncated]")
+		lines = append(lines[:120], "[preview truncated to 120 lines]")
 	}
 	return strings.Join(lines, "\n"), nil
 }
 
-func looksTextual(data []byte) bool {
-	if len(data) == 0 {
+func isPreviewableTextName(name string) bool {
+	base := strings.ToLower(filepath.Base(name))
+	if strings.HasPrefix(base, ".env") {
 		return true
 	}
-	if bytes.IndexByte(data, 0) >= 0 {
-		return false
+	switch base {
+	case ".bashrc", ".bash_profile", ".zshrc", ".zprofile", ".profile",
+		".gitignore", ".gitattributes", ".gitmodules", ".dockerignore",
+		".editorconfig", ".npmrc", ".yarnrc", ".buckconfig", "dockerfile",
+		"makefile", "gnumakefile", "justfile", "cargo.lock", "go.sum",
+		"package-lock.json", "pnpm-lock.yaml", "yarn.lock":
+		return true
 	}
-	return utf8.Valid(data)
-}
-
-func isPreviewableTextName(name string) bool {
-	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(name)), ".")
+	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(base)), ".")
 	switch ext {
-	case "", "txt", "md", "go", "json", "yaml", "yml", "toml", "ini", "cfg", "conf", "log", "csv", "ts", "tsx", "js", "jsx", "py", "sh", "xml", "html", "css", "scss", "rb", "rs", "java", "c", "h", "cpp", "hpp":
+	case "", "txt", "md", "markdown", "rst", "go", "mod", "sum", "json", "jsonc", "yaml", "yml", "toml", "ini", "cfg", "conf", "log", "csv", "tsv", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "sh", "bash", "zsh", "fish", "xml", "html", "htm", "css", "scss", "sass", "less", "rb", "rs", "java", "kt", "kts", "swift", "cs", "fs", "php", "pl", "lua", "vim", "sql", "graphql", "gql", "vue", "svelte", "proto", "diff", "patch", "c", "h", "cc", "cpp", "hh", "hpp", "cxx", "hxx":
 		return true
 	default:
 		return false

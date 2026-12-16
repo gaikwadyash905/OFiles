@@ -2,6 +2,8 @@ package fs
 
 import (
 	"bytes"
+	"context"
+	"fmt"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -24,6 +26,7 @@ type GitStatusSnapshot struct {
 type gitStatusCacheEntry struct {
 	snapshot   GitStatusSnapshot
 	refreshing bool
+	generation uint64
 }
 
 var (
@@ -38,7 +41,11 @@ func GetGitStatus(dir string) map[string]string {
 }
 
 func GetGitStatusSnapshot(dir string) GitStatusSnapshot {
-	repoRoot, err := gitRepoRoot(dir)
+	return GetGitStatusSnapshotContext(context.Background(), dir)
+}
+
+func GetGitStatusSnapshotContext(ctx context.Context, dir string) GitStatusSnapshot {
+	repoRoot, err := gitRepoRootContext(ctx, dir)
 	if err != nil || repoRoot == "" {
 		return GitStatusSnapshot{}
 	}
@@ -55,73 +62,128 @@ func GetGitStatusSnapshot(dir string) GitStatusSnapshot {
 	if ok && entry.snapshot.Status != nil {
 		snapshot := entry.snapshot
 		if !entry.refreshing {
+			entry.generation++
 			entry.refreshing = true
 			gitStatusCache[repoRoot] = entry
-			go refreshGitStatus(repoRoot)
+			go refreshGitStatus(repoRoot, entry.generation)
 		}
 		gitStatusCacheMu.Unlock()
 		return snapshot
 	}
 	gitStatusCacheMu.Unlock()
 
-	snapshot := scanGitStatus(repoRoot, false)
+	gitStatusCacheMu.Lock()
+	entry = gitStatusCache[repoRoot]
+	entry.generation++
+	generation := entry.generation
+	entry.refreshing = true
+	gitStatusCache[repoRoot] = entry
+	gitStatusCacheMu.Unlock()
+
+	snapshot := scanGitStatusContext(ctx, repoRoot, false)
 	if snapshot.RepoRoot == "" {
+		finishGitStatusRefresh(repoRoot, generation)
 		return snapshot
 	}
 
 	gitStatusCacheMu.Lock()
-	gitStatusCache[repoRoot] = gitStatusCacheEntry{snapshot: snapshot}
-	if !snapshot.Complete {
-		entry := gitStatusCache[repoRoot]
-		entry.refreshing = true
-		gitStatusCache[repoRoot] = entry
-		go refreshGitStatus(repoRoot)
+	entry = gitStatusCache[repoRoot]
+	if entry.generation != generation {
+		current := entry.snapshot
+		gitStatusCacheMu.Unlock()
+		if current.Status != nil {
+			return current
+		}
+		return snapshot
 	}
+	entry.snapshot = snapshot
+	entry.refreshing = false
+	if !snapshot.Complete {
+		entry.generation++
+		entry.refreshing = true
+	}
+	refreshGeneration := entry.generation
+	gitStatusCache[repoRoot] = entry
 	gitStatusCacheMu.Unlock()
+	if !snapshot.Complete {
+		go refreshGitStatus(repoRoot, refreshGeneration)
+	}
 	return snapshot
 }
 
 func RefreshGitStatus(dir string) GitStatusSnapshot {
-	repoRoot, err := gitRepoRoot(dir)
+	return RefreshGitStatusContext(context.Background(), dir)
+}
+
+// RefreshGitStatusContext runs a complete status scan, including individual
+// untracked paths, and replaces the cached snapshot for the worktree.
+func RefreshGitStatusContext(ctx context.Context, dir string) GitStatusSnapshot {
+	repoRoot, err := gitRepoRootContext(ctx, dir)
 	if err != nil || repoRoot == "" {
 		return GitStatusSnapshot{}
 	}
-	snapshot := scanGitStatus(repoRoot, true)
+	gitStatusCacheMu.Lock()
+	entry := gitStatusCache[repoRoot]
+	entry.generation++
+	generation := entry.generation
+	entry.refreshing = true
+	gitStatusCache[repoRoot] = entry
+	gitStatusCacheMu.Unlock()
+
+	snapshot := scanGitStatusContext(ctx, repoRoot, true)
 	if snapshot.RepoRoot == "" {
+		finishGitStatusRefresh(repoRoot, generation)
 		return snapshot
 	}
-	gitStatusCacheMu.Lock()
-	gitStatusCache[repoRoot] = gitStatusCacheEntry{snapshot: snapshot}
-	gitStatusCacheMu.Unlock()
+	publishGitStatusSnapshot(repoRoot, generation, snapshot)
 	return snapshot
 }
 
-func refreshGitStatus(repoRoot string) {
+func refreshGitStatus(repoRoot string, generation uint64) {
 	snapshot := scanGitStatus(repoRoot, true)
 	if snapshot.RepoRoot == "" {
-		gitStatusCacheMu.Lock()
-		entry := gitStatusCache[repoRoot]
-		entry.refreshing = false
-		gitStatusCache[repoRoot] = entry
-		gitStatusCacheMu.Unlock()
+		finishGitStatusRefresh(repoRoot, generation)
 		return
 	}
+	publishGitStatusSnapshot(repoRoot, generation, snapshot)
+}
+
+func publishGitStatusSnapshot(repoRoot string, generation uint64, snapshot GitStatusSnapshot) bool {
 	gitStatusCacheMu.Lock()
-	gitStatusCache[repoRoot] = gitStatusCacheEntry{snapshot: snapshot}
 	entry := gitStatusCache[repoRoot]
+	if entry.generation != generation {
+		gitStatusCacheMu.Unlock()
+		return false
+	}
+	entry.snapshot = snapshot
 	entry.refreshing = false
 	gitStatusCache[repoRoot] = entry
+	gitStatusCacheMu.Unlock()
+	return true
+}
+
+func finishGitStatusRefresh(repoRoot string, generation uint64) {
+	gitStatusCacheMu.Lock()
+	entry := gitStatusCache[repoRoot]
+	if entry.generation == generation {
+		entry.refreshing = false
+		gitStatusCache[repoRoot] = entry
+	}
 	gitStatusCacheMu.Unlock()
 }
 
 func scanGitStatus(repoRoot string, deep bool) GitStatusSnapshot {
-	args := []string{"status", "--porcelain=v1", "--branch"}
+	return scanGitStatusContext(context.Background(), repoRoot, deep)
+}
+
+func scanGitStatusContext(ctx context.Context, repoRoot string, deep bool) GitStatusSnapshot {
+	args := []string{"status", "--porcelain=v1", "--branch", "-z"}
 	if deep {
 		args = append(args, "-uall")
 	} else {
 		args = append(args, "-uno")
 	}
-	cmd := exec.Command("git", args...)
+	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = repoRoot
 	out, err := cmd.Output()
 	if err != nil {
@@ -136,37 +198,38 @@ func scanGitStatus(repoRoot string, deep bool) GitStatusSnapshot {
 		NeedsDeep: !deep,
 	}
 
-	lines := strings.Split(string(out), "\n")
-	for _, line := range lines {
-		if line == "" {
+	records := bytes.Split(out, []byte{0})
+	for i := 0; i < len(records); i++ {
+		record := string(records[i])
+		if record == "" {
 			continue
 		}
-		if strings.HasPrefix(line, "## ") {
-			snapshot.Branch = parseBranchLine(line)
+		if strings.HasPrefix(record, "## ") {
+			snapshot.Branch = parseBranchLine(record)
 			continue
 		}
-		if len(line) <= 3 {
+		if len(record) < 4 || record[2] != ' ' {
 			continue
 		}
-		code := strings.TrimSpace(line[:2])
-		file := strings.TrimSpace(line[3:])
+		code := record[:2]
+		file := record[3:]
 		if file == "" {
 			continue
 		}
-		if strings.Contains(file, " -> ") {
-			parts := strings.Split(file, " -> ")
-			file = parts[len(parts)-1]
+		// In porcelain v1 -z, a rename record contains destination then source.
+		if code[0] == 'R' || code[1] == 'R' || code[0] == 'C' || code[1] == 'C' {
+			i++
 		}
 		absPath := filepath.Join(repoRoot, filepath.FromSlash(file))
-		if relToRoot, err := filepath.Rel(repoRoot, absPath); err == nil && strings.HasPrefix(relToRoot, "../") {
+		if relToRoot, err := filepath.Rel(repoRoot, absPath); err != nil || relToRoot == ".." || strings.HasPrefix(relToRoot, ".."+string(filepath.Separator)) {
 			continue
 		}
-		snapshot.Status[filepath.Base(file)] = code
+		snapshot.Status[file] = code
 		if isConflictCode(code) {
-			snapshot.Conflicts = append(snapshot.Conflicts, filepath.Base(file))
+			snapshot.Conflicts = append(snapshot.Conflicts, file)
 		}
 		if code == "!!" {
-			snapshot.Ignored = append(snapshot.Ignored, filepath.Base(file))
+			snapshot.Ignored = append(snapshot.Ignored, file)
 		}
 	}
 	return snapshot
@@ -190,12 +253,16 @@ func isConflictCode(code string) bool {
 	case "UU", "AA", "DD", "AU", "UA", "DU", "UD":
 		return true
 	default:
-		return strings.ContainsRune(code, 'U') || strings.ContainsRune(code, 'D')
+		return false
 	}
 }
 
 func gitRepoRoot(dir string) (string, error) {
-	rootCmd := exec.Command("git", "rev-parse", "--show-toplevel")
+	return gitRepoRootContext(context.Background(), dir)
+}
+
+func gitRepoRootContext(ctx context.Context, dir string) (string, error) {
+	rootCmd := exec.CommandContext(ctx, "git", "rev-parse", "--show-toplevel")
 	rootCmd.Dir = dir
 	rootOut, err := rootCmd.Output()
 	if err != nil {
@@ -212,17 +279,25 @@ func GitRepoRoot(dir string) (string, error) {
 	return gitRepoRoot(dir)
 }
 
+func GitRepoRootContext(ctx context.Context, dir string) (string, error) {
+	return gitRepoRootContext(ctx, dir)
+}
+
 func GetGitBranch(dir string) string {
 	snapshot := GetGitStatusSnapshot(dir)
 	return snapshot.Branch
 }
 
 func ListGitBranches(dir string) ([]string, error) {
-	repoRoot, err := gitRepoRoot(dir)
+	return ListGitBranchesContext(context.Background(), dir)
+}
+
+func ListGitBranchesContext(ctx context.Context, dir string) ([]string, error) {
+	repoRoot, err := gitRepoRootContext(ctx, dir)
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.Command("git", "branch", "--format", "%(refname:short)")
+	cmd := exec.CommandContext(ctx, "git", "branch", "--format", "%(refname:short)")
 	cmd.Dir = repoRoot
 	out, err := cmd.Output()
 	if err != nil {
@@ -240,17 +315,29 @@ func ListGitBranches(dir string) ([]string, error) {
 }
 
 func SwitchGitBranch(dir, branch string) error {
-	repoRoot, err := gitRepoRoot(dir)
+	return SwitchGitBranchContext(context.Background(), dir, branch)
+}
+
+func SwitchGitBranchContext(ctx context.Context, dir, branch string) error {
+	repoRoot, err := gitRepoRootContext(ctx, dir)
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command("git", "switch", branch)
+	cmd := exec.CommandContext(ctx, "git", "switch", branch)
 	cmd.Dir = repoRoot
-	return cmd.Run()
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("git switch %q: %w: %s", branch, err, strings.TrimSpace(string(output)))
+	}
+	return nil
 }
 
 func CreateGitBranch(dir, branch, startPoint string) error {
-	repoRoot, err := gitRepoRoot(dir)
+	return CreateGitBranchContext(context.Background(), dir, branch, startPoint)
+}
+
+func CreateGitBranchContext(ctx context.Context, dir, branch, startPoint string) error {
+	repoRoot, err := gitRepoRootContext(ctx, dir)
 	if err != nil {
 		return err
 	}
@@ -258,17 +345,44 @@ func CreateGitBranch(dir, branch, startPoint string) error {
 	if startPoint != "" {
 		args = append(args, startPoint)
 	}
-	cmd := exec.Command("git", args...)
+	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = repoRoot
-	return cmd.Run()
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("git switch -c %q: %w: %s", branch, err, strings.TrimSpace(string(output)))
+	}
+	return nil
 }
 
 func StagePath(dir, path string) error {
-	return runGitPathCommand(dir, "add", path)
+	return StagePathContext(context.Background(), dir, path)
+}
+
+func StagePathContext(ctx context.Context, dir, path string) error {
+	return runGitPathCommandContext(ctx, dir, "add", "--", path)
 }
 
 func UnstagePath(dir, path string) error {
-	return runGitPathCommand(dir, "restore", "--staged", path)
+	return UnstagePathContext(context.Background(), dir, path)
+}
+
+func UnstagePathContext(ctx context.Context, dir, path string) error {
+	if err := runGitPathCommandContext(ctx, dir, "restore", "--staged", "--", path); err == nil {
+		return nil
+	} else {
+		repoRoot, rootErr := gitRepoRootContext(ctx, dir)
+		if rootErr != nil {
+			return err
+		}
+		verifyHead := exec.CommandContext(ctx, "git", "rev-parse", "--verify", "HEAD")
+		verifyHead.Dir = repoRoot
+		if headErr := verifyHead.Run(); headErr == nil {
+			return err
+		}
+		// An unborn branch has no HEAD entry to restore from. Removing the
+		// index entry preserves the working file and makes it untracked again.
+		return runGitPathCommandContext(ctx, dir, "rm", "--cached", "--", path)
+	}
 }
 
 func OpenGitDiffTool(dir, path string) error {
@@ -282,22 +396,61 @@ func OpenGitDiffTool(dir, path string) error {
 }
 
 func runGitPathCommand(dir string, action string, extra ...string) error {
-	repoRoot, err := gitRepoRoot(dir)
+	return runGitPathCommandContext(context.Background(), dir, action, extra...)
+}
+
+func runGitPathCommandContext(ctx context.Context, dir string, action string, extra ...string) error {
+	repoRoot, err := gitRepoRootContext(ctx, dir)
 	if err != nil {
 		return err
 	}
+	if len(extra) == 0 {
+		return fmt.Errorf("git %s: missing path", action)
+	}
+	path := extra[len(extra)-1]
+	absPath := path
+	if !filepath.IsAbs(absPath) {
+		absPath = filepath.Join(dir, absPath)
+	}
+	gitPath, err := filepath.Rel(repoRoot, filepath.Clean(absPath))
+	if err != nil {
+		return err
+	}
+	if gitPath == ".." || strings.HasPrefix(gitPath, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("path %q is outside Git worktree", path)
+	}
+	extra[len(extra)-1] = gitPath
 	args := append([]string{action}, extra...)
-	cmd := exec.Command("git", args...)
+	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = repoRoot
-	return cmd.Run()
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("git %s: %w: %s", action, err, strings.TrimSpace(string(output)))
+	}
+	return nil
 }
 
 func GetGitDiff(dir, file string) string {
-	cmd := exec.Command("git", "diff", "--color=always", file)
-	cmd.Dir = dir
-	out, err := cmd.Output()
-	if err != nil || len(bytes.TrimSpace(out)) == 0 {
-		return ""
+	diff, _ := GetGitDiffContext(context.Background(), dir, file, false)
+	return diff
+}
+
+// GetGitDiffContext returns the current worktree diff, or the cached diff when
+// staged is true. The path is interpreted relative to dir by Git.
+func GetGitDiffContext(ctx context.Context, dir, file string, staged bool) (string, error) {
+	args := []string{"diff", "--color=always"}
+	if staged {
+		args = append(args, "--cached")
 	}
-	return string(out)
+	args = append(args, "--", file)
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", fmt.Errorf("git diff: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return string(out), nil
 }

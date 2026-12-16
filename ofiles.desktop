@@ -2,9 +2,9 @@
 Type=Application
 Name=OFiles
 Comment=A modern terminal file manager
-Exec=ofiles %F
+Exec=ofiles %f
 Terminal=true
-Categories=System;FileTools;FileManager;Utility;Core;
+Categories=System;FileTools;FileManager;Core;
 MimeType=inode/directory;
 Icon=system-file-manager
 Keywords=file;manager;explorer;

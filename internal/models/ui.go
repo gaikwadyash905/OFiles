@@ -19,6 +19,7 @@ const (
 	ModeFavourites
 	ModeMounts
 	ModeGitConflict
+	ModeGitChanges
 	ModeCommandPalette
 	ModeMacroRecord
 	ModeMacroPlay
@@ -34,6 +35,8 @@ const (
 	JobStatusPaused
 	JobStatusCompleted
 	JobStatusFailed
+	JobStatusCanceling
+	JobStatusCanceled
 )
 
 type Job struct {
@@ -57,6 +60,14 @@ type Job struct {
 	RetryLimit       int
 	Resume           bool
 	Warnings         []string
+	Cancel           func()
+	Done             <-chan struct{}
+	Retryable        int
+	FromPaste        bool
+	// StagedSources records staged paths that this job is allowed to consume.
+	StagedSources       []string
+	OriginalFavourites  []string
+	OriginalStagedPaths []string
 }
 
 type NavMark struct {
@@ -64,61 +75,91 @@ type NavMark struct {
 	Cursor int
 }
 
+type LayoutRatios struct {
+	Parent  int
+	Current int
+	Preview int
+}
+
+type GitChange struct {
+	Path   string
+	Status string
+}
+
 type UIState struct {
-	Cwd               string
-	AllFiles          []FileInfo
-	Files             []FileInfo
-	ParentFiles       []FileInfo
-	ChildFiles        []FileInfo
-	Cursor            int
-	Mode              Mode
-	Command           string
-	NewItemInput      string
-	CommandHistory    []string
-	HistoryIndex      int
-	Search            string
-	FzfQuery          string
-	FzfCursor         int
-	FzfResults        []string
-	Staged            map[string]bool // Absolute paths
-	ConfirmAction     string
-	ConfirmDestructor func() error
-	ConfirmInput      string
-	ConfirmRequired   string
-	ConfirmTier       ConfirmTier
-	GitStatus         map[string]string // File relative path -> git status code
-	GitIgnored        map[string]bool
-	IsGitRepo         bool
-	Favourites        []string
-	FavCursor         int
-	FavouritesQuery   string
+	Cwd                string
+	AllFiles           []FileInfo
+	Files              []FileInfo
+	ParentFiles        []FileInfo
+	ChildFiles         []FileInfo
+	Cursor             int
+	Mode               Mode
+	Command            string
+	NewItemInput       string
+	CommandHistory     []string
+	HistoryIndex       int
+	Search             string
+	FzfQuery           string
+	FzfCursor          int
+	FzfResults         []string
+	FzfRecursive       bool
+	FzfLoading         bool
+	FzfTruncated       bool
+	FzfIncludeIgnored  bool
+	FzfProject         bool
+	FzfMatchCount      int
+	Staged             map[string]bool // Absolute paths
+	ConfirmDetails     []string
+	ConfirmOffset      int
+	ConfirmAction      string
+	ConfirmDestructor  func() error
+	ConfirmInput       string
+	ConfirmRequired    string
+	ConfirmTier        ConfirmTier
+	GitStatus          map[string]string // File relative path -> git status code
+	GitIgnored         map[string]bool
+	IsGitRepo          bool
+	Favourites         []string
+	FavCursor          int
+	FavouritesQuery    string
 	FavouritesFiltered []string
-	FavouritesSearch  bool
-	Mounts            []string
-	MountCursor       int
-	MountsQuery       string
-	MountsFiltered    []string
-	MountsSearch      bool
-	GitBranch         string
-	GitConflicts      []string
-	GitConflictCursor int
-	PendingSelect     string
-	Jobs              []*Job
-	ShowJobQueue      bool
-	Width             int
-	Height            int
-	Message           string // Status bar message/error
-	QuietMode         bool
-	NoNoiseMode       bool
-	MinimalChrome     bool
-	Offset            int    // Scroll offset
-	ShowPreview       bool   // Toggle preview modal
-	ShowPreviewText   bool   // Toggle preview text in footer
-	ShowIcons         bool   // Toggle file icons in lists
-	PreviewImageError string // Error message for image preview
-	PreviewDiffText   string
-	ShellOutput       string
-	ShellCommand      string
+	FavouritesSearch   bool
+	Mounts             []string
+	MountCursor        int
+	MountsQuery        string
+	MountsFiltered     []string
+	MountsSearch       bool
+	GitBranch          string
+	GitRepoRoot        string
+	GitConflicts       []string
+	GitConflictCursor  int
+	GitChanges         []GitChange
+	GitChangeCursor    int
+	PendingSelect      string
+	Jobs               []*Job
+	ShowJobQueue       bool
+	JobCursor          int
+	Width              int
+	Height             int
+	LayoutRatios       LayoutRatios
+	Message            string // Status bar message/error
+	LoadingDirectory   bool
+	CheckingOverwrites bool
+	PlanningPaste      bool
+	PendingFileOpPlans int
+	QuietMode          bool
+	NoNoiseMode        bool
+	MinimalChrome      bool
+	Offset             int    // Scroll offset
+	ShowPreview        bool   // Toggle preview modal
+	ShowPreviewText    bool   // Toggle preview text in footer
+	ShowIcons          bool   // Toggle file icons in lists
+	PreviewImageError  string // Error message for image preview
+	PreviewDiffText    string
+	PreviewOffset      int // Line offset for scrolling text and diff previews
+	ShellOutput        string
+	ShellCommand       string
+	ShellOutputOffset  int // First visible wrapped row of captured command output
 
 	// Command Palette
 	PaletteQuery        string         // Search query in palette
@@ -141,6 +182,8 @@ type UIState struct {
 	RenameInput  string
 	VisualAnchor int
 	ShowHidden   bool
+	ShowSizes    bool
+	StagedAction string // "copy" or "move" for the shared staging area
 	PendingKey   string
 	SortMode     string // "name", "size", "time", "ext"
 	SortReverse  bool

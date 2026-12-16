@@ -2,7 +2,6 @@ package ui
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -10,73 +9,139 @@ import (
 	"github.com/gaikwadyash905/OFiles/internal/models"
 )
 
-func renderMillerLayout(state models.UIState, hints KeyHints) string {
-	if hints.Enter == "" {
-		hints = DefaultKeyHints()
-	}
-	width := state.Width
-	height := state.Height
-	if width < 30 {
-		width = 30
-	}
-	if height < 10 {
-		height = 10
-	}
+type millerGeometry struct {
+	Width, Height                             int
+	Narrow                                    bool
+	ParentOuterWidth, CurrentOuterWidth       int
+	PreviewOuterWidth                         int
+	ParentWidth, CurrentWidth, PreviewWidth   int
+	PathRowOuterHeight, PathRowHeight         int
+	TopInputPrompt, FooterVisible             bool
+	ChromeHeight, BoxOuterHeight, BoxHeight   int
+	CurrentBoxHeight, PreviewBoxHeight        int
+	StackPreview                              bool
+	PreviewVisible                            bool
+	PreviewX, PreviewY                        int
+	PreviewContentWidth, PreviewContentHeight int
+}
 
-	minOuterWidth := 10
-	parentOuterWidth := width * 20 / 100
-	previewOuterWidth := width * 30 / 100
-	if parentOuterWidth < minOuterWidth {
-		parentOuterWidth = minOuterWidth
+func calculateMillerGeometry(state models.UIState) millerGeometry {
+	width, height := state.Width, state.Height
+	if width < 1 {
+		width = 80
 	}
-	if previewOuterWidth < minOuterWidth {
-		previewOuterWidth = minOuterWidth
+	if height < 1 {
+		height = 24
 	}
-	currentOuterWidth := width - parentOuterWidth - previewOuterWidth
-	if currentOuterWidth < minOuterWidth {
-		currentOuterWidth = minOuterWidth
-		previewOuterWidth = width - parentOuterWidth - currentOuterWidth
-		if previewOuterWidth < minOuterWidth {
-			previewOuterWidth = minOuterWidth
-			parentOuterWidth = width - currentOuterWidth - previewOuterWidth
-			if parentOuterWidth < minOuterWidth {
-				parentOuterWidth = minOuterWidth
-			}
+	narrow := width < 72
+	parentOuterWidth, previewOuterWidth, currentOuterWidth := 0, 0, width
+	if !narrow {
+		parentOuterWidth, currentOuterWidth, previewOuterWidth = allocateMillerColumnWidths(width, state.LayoutRatios)
+	}
+	parentWidth := max(1, parentOuterWidth-2)
+	previewWidth := max(1, previewOuterWidth-2)
+	currentWidth := max(1, currentOuterWidth-2)
+	if narrow {
+		previewWidth = currentWidth
+	}
+	topInputPrompt := state.Mode == models.ModeCommand || state.Mode == models.ModeSearch
+	completionFeedbackVisible := state.Mode == models.ModeCommand && isCommandCompletionMessage(state.Message)
+	footerVisible := !state.MinimalChrome || (showsInputFooter(state) && (!topInputPrompt || !completionFeedbackVisible))
+	if len(state.Staged) > 0 || isCriticalStatusMessage(visibleStatusMessage(state)) {
+		footerVisible = true
+	}
+	for _, job := range state.Jobs {
+		if job.Status == models.JobStatusRunning || job.Status == models.JobStatusCanceling {
+			footerVisible = true
+			break
 		}
 	}
-
-	parentWidth := parentOuterWidth - 2
-	previewWidth := previewOuterWidth - 2
-	currentWidth := currentOuterWidth - 2
-	if parentWidth < 1 {
-		parentWidth = 1
-	}
-	if previewWidth < 1 {
-		previewWidth = 1
-	}
-	if currentWidth < 1 {
-		currentWidth = 1
-	}
-
 	pathRowOuterHeight := PathRowHeight
 	pathRowHeight := pathRowOuterHeight - 2
 	if pathRowHeight < 1 {
 		pathRowHeight = 1
 		pathRowOuterHeight = pathRowHeight + 2
 	}
-	footerHeight := 1
-	boxOuterHeight := height - pathRowOuterHeight - footerHeight
-	if boxOuterHeight < 3 {
-		boxOuterHeight = 3
+	if !state.MinimalChrome {
+		reservedRows := 3 // Keep a useful, bordered file-list viewport.
+		if topInputPrompt {
+			reservedRows++
+		}
+		if completionFeedbackVisible {
+			reservedRows++
+		}
+		if footerVisible {
+			reservedRows++
+		}
+		maxPathRowHeight := max(3, height-reservedRows)
+		pathRowOuterHeight = min(pathRowOuterHeight, maxPathRowHeight)
+		pathRowHeight = pathRowOuterHeight - 2
 	}
-	boxHeight := boxOuterHeight - 2
-	if boxHeight < 1 {
-		boxHeight = 1
+	chromeHeight := 0
+	if !state.MinimalChrome {
+		chromeHeight += pathRowOuterHeight
 	}
+	if topInputPrompt {
+		chromeHeight++
+	}
+	if completionFeedbackVisible {
+		chromeHeight++
+	}
+	if footerVisible {
+		chromeHeight++
+	}
+	boxOuterHeight := max(3, height-chromeHeight)
+	boxHeight := max(1, boxOuterHeight-2)
+	currentBoxHeight, previewBoxHeight := boxHeight, boxHeight
+	stackPreview := narrow && state.ShowPreview && boxOuterHeight >= 6
+	if stackPreview {
+		listOuterHeight := boxOuterHeight / 2
+		previewOuterHeight := boxOuterHeight - listOuterHeight
+		currentBoxHeight = max(1, listOuterHeight-2)
+		previewBoxHeight = max(1, previewOuterHeight-2)
+	}
+	previewContentWidth := max(0, previewWidth-2) // panel border and cell padding
+	previewX := parentOuterWidth + currentOuterWidth + 1
+	previewY := chromeHeight + 1
+	previewVisible := state.ShowPreview && (!narrow || stackPreview)
+	if narrow {
+		previewX = 1
+		if stackPreview {
+			previewY += currentBoxHeight + 2
+		}
+	}
+	return millerGeometry{
+		Width: width, Height: height, Narrow: narrow,
+		ParentOuterWidth: parentOuterWidth, CurrentOuterWidth: currentOuterWidth, PreviewOuterWidth: previewOuterWidth,
+		ParentWidth: parentWidth, CurrentWidth: currentWidth, PreviewWidth: previewWidth,
+		PathRowOuterHeight: pathRowOuterHeight, PathRowHeight: pathRowHeight,
+		TopInputPrompt: topInputPrompt, FooterVisible: footerVisible,
+		ChromeHeight: chromeHeight, BoxOuterHeight: boxOuterHeight, BoxHeight: boxHeight,
+		CurrentBoxHeight: currentBoxHeight, PreviewBoxHeight: previewBoxHeight, StackPreview: stackPreview,
+		PreviewVisible: previewVisible, PreviewX: previewX, PreviewY: previewY,
+		PreviewContentWidth: previewContentWidth, PreviewContentHeight: previewBoxHeight,
+	}
+}
 
-	activeBorderStyle := lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(highlight).Width(currentWidth).Height(boxHeight)
-	normalBorderStyle := lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(subtle).Width(parentWidth).Height(boxHeight)
-	previewBorderStyle := normalBorderStyle.Copy().Width(previewWidth)
+func renderMillerLayout(state models.UIState, hints KeyHints) (rendered string) {
+	defer func() { rendered = constrainPopup(rendered, state) }()
+	if hints.Enter == "" {
+		hints = DefaultKeyHints()
+	}
+	geometry := calculateMillerGeometry(state)
+	completionFeedbackVisible := state.Mode == models.ModeCommand && isCommandCompletionMessage(state.Message)
+	width := geometry.Width
+	narrow := geometry.Narrow
+	parentWidth, currentWidth, previewWidth := geometry.ParentWidth, geometry.CurrentWidth, geometry.PreviewWidth
+	pathRowHeight := geometry.PathRowHeight
+	topInputPrompt, footerVisible := geometry.TopInputPrompt, geometry.FooterVisible
+	boxHeight := geometry.BoxHeight
+	currentBoxHeight, previewBoxHeight := geometry.CurrentBoxHeight, geometry.PreviewBoxHeight
+	stackPreview := geometry.StackPreview
+
+	activeBorderStyle := lipgloss.NewStyle().Border(configuredBorder).BorderForeground(highlight).Width(currentWidth).Height(currentBoxHeight)
+	normalBorderStyle := lipgloss.NewStyle().Border(configuredBorder).BorderForeground(subtle).Width(parentWidth).Height(boxHeight)
+	previewBorderStyle := normalBorderStyle.Copy().Width(previewWidth).Height(previewBoxHeight)
 
 	contentPad := 2 // cellStyle has left/right padding of 1
 	parentContentWidth := parentWidth - contentPad
@@ -100,11 +165,11 @@ func renderMillerLayout(state models.UIState, hints KeyHints) string {
 			if i >= pLimit {
 				break
 			}
-			style := cellStyle
+			style := cellStyle.Copy().Foreground(subtle)
 			if f.Name == parentName {
 				style = style.Copy().Foreground(highlight).Bold(true)
 			}
-			name := f.Name
+			name := safeTerminalText(f.Name)
 			if f.IsDir {
 				name += "/"
 			}
@@ -120,8 +185,22 @@ func renderMillerLayout(state models.UIState, hints KeyHints) string {
 	parentBox := normalBorderStyle.Render(padLines(parentB.String(), boxHeight))
 
 	var currentB strings.Builder
+	if len(state.Files) == 0 {
+		message, action := "Empty folder", hints.NewItem+" create file or folder"
+		if len(state.Search) > 1 {
+			message, action = "No matching files", "Esc clear filter"
+		} else if len(state.AllFiles) > 0 && !state.ShowHidden {
+			message, action = "Only hidden files", "zh show hidden files"
+		}
+		for i, line := range []string{message, action} {
+			if i >= currentBoxHeight {
+				break
+			}
+			currentB.WriteString(cellStyle.Render(truncate(line, currentContentWidth)) + "\n")
+		}
+	}
 	start := state.Offset
-	end := start + boxHeight
+	end := start + currentBoxHeight
 	if end > len(state.Files) {
 		end = len(state.Files)
 	}
@@ -134,12 +213,16 @@ func renderMillerLayout(state models.UIState, hints KeyHints) string {
 		if isSelected {
 			style = style.Copy().Foreground(highlight).Bold(true).Background(selectionBg)
 		} else if inVisualRange {
-			style = style.Copy().Foreground(lipgloss.Color("#f8f8f2")).Background(lipgloss.Color("#44475a")).Bold(true)
+			style = visualRangeStyle()
 		}
 
-		nameStr := f.Name
+		nameStr := safeTerminalText(f.Name)
 		if state.Staged[filepath.Join(state.Cwd, f.Name)] {
-			nameStr = "*" + nameStr
+			marker := "*"
+			if state.StagedAction == "move" {
+				marker = ">"
+			}
+			nameStr = marker + nameStr
 			if i != state.Cursor {
 				style = style.Copy().Foreground(special)
 			}
@@ -185,24 +268,33 @@ func renderMillerLayout(state models.UIState, hints KeyHints) string {
 		}
 
 		indexStr := fmt.Sprintf("%3d", i+1)
+		if isSelected {
+			indexStr = fmt.Sprintf(">%2d", i+1)
+		} else if inVisualRange {
+			indexStr = fmt.Sprintf("+%2d", i+1)
+		}
 		divider := "│"
+		if configuredBorder.Left == "|" {
+			divider = "|"
+		}
 		if !isSelected {
 			indexStr = lipgloss.NewStyle().Foreground(subtle).Render(indexStr)
 			divider = lipgloss.NewStyle().Foreground(subtle).Render(divider)
 			if tagStr != " " {
-				switch tagStr {
-				case "M":
-					tagStr = lipgloss.NewStyle().Foreground(lipgloss.Color("#f1fa8c")).Render(tagStr)
-				case "U", "A":
-					tagStr = lipgloss.NewStyle().Foreground(lipgloss.Color("#50fa7b")).Render(tagStr)
-				case "D":
-					tagStr = lipgloss.NewStyle().Foreground(lipgloss.Color("#ff5555")).Render(tagStr)
-				}
+				tagStr = gitStatusTagStyle(tagStr).Render(tagStr)
 			}
 		}
 		prefix := indexStr + " " + tagStr + " " + divider + " "
 
 		availableForName := currentContentWidth - lipgloss.Width(prefix)
+		showSize := state.ShowSizes && availableForName >= 25
+		sizeText := ""
+		if showSize {
+			availableForName -= 9 // one spacer and an eight-cell, right-aligned size column
+			if !f.IsDir {
+				sizeText = formatSize(f.Size)
+			}
+		}
 		if availableForName < 0 {
 			availableForName = 0
 		}
@@ -210,28 +302,36 @@ func renderMillerLayout(state models.UIState, hints KeyHints) string {
 		truncatedName := truncate(nameStr, availableForName)
 		displayStr := prefix + truncatedName
 
-		padLen := currentContentWidth - lipgloss.Width(displayStr)
+		rowWidth := currentContentWidth
+		if showSize {
+			rowWidth -= 9
+		}
+		padLen := rowWidth - lipgloss.Width(displayStr)
 		if padLen < 0 {
 			padLen = 0
 		}
 
 		displayStr += strings.Repeat(" ", padLen)
+		if showSize {
+			displayStr += " " + fmt.Sprintf("%8s", sizeText)
+		}
 		currentB.WriteString(style.Render(displayStr) + "\n")
 	}
-	currentBox := activeBorderStyle.Render(padLines(currentB.String(), boxHeight))
+	currentBox := activeBorderStyle.Render(padLines(currentB.String(), currentBoxHeight))
 
 	var previewB strings.Builder
 	if state.PreviewImageError != "" {
-		errStyle := cellStyle.Copy().Foreground(lipgloss.Color("#FF5555"))
-		previewB.WriteString(errStyle.Render(truncate(state.PreviewImageError, previewContentWidth)) + "\n")
+		previewB.WriteString(errorStyle.Render(truncate(safeTerminalText(state.PreviewImageError), previewContentWidth)) + "\n")
 	}
 	if len(state.Files) > 0 && state.Cursor < len(state.Files) {
 		f := state.Files[state.Cursor]
 		if state.ShowPreview {
 			if state.PreviewDiffText != "" {
-				previewB.WriteString(renderPreviewText(state.PreviewDiffText, previewContentWidth, boxHeight))
-			} else if !f.IsDir {
-				previewContentHeight := boxHeight
+				previewB.WriteString(renderPreviewTextAt(state.PreviewDiffText, previewContentWidth, previewBoxHeight, state.PreviewOffset))
+			} else if f.IsDir {
+				writeDirectoryMetadata(&previewB, f, state.ChildFiles, previewContentWidth)
+			} else {
+				previewContentHeight := previewBoxHeight
 				imageHeight := 0
 				ext := strings.ToLower(filepath.Ext(f.Name))
 				switch ext {
@@ -244,20 +344,14 @@ func renderMillerLayout(state models.UIState, hints KeyHints) string {
 				if imageHeight > 0 {
 					previewB.WriteString(strings.Repeat("\n", imageHeight))
 				}
-				info, _ := os.Stat(filepath.Join(state.Cwd, f.Name))
-				if info != nil {
-					sizeStr := formatSize(info.Size())
-					previewB.WriteString(cellStyle.Render(truncate("File: "+f.Name, previewContentWidth)) + "\n")
-					previewB.WriteString(cellStyle.Render(truncate("Size: "+sizeStr, previewContentWidth)) + "\n")
-					previewB.WriteString(cellStyle.Render(truncate("Mode: "+info.Mode().String(), previewContentWidth)) + "\n")
-				}
+				writeFileMetadata(&previewB, f, previewContentWidth)
 			}
 		} else if f.IsDir && state.ChildFiles != nil {
 			for i, ch := range state.ChildFiles {
-				if i >= boxHeight {
+				if i >= previewBoxHeight {
 					break
 				}
-				name := ch.Name
+				name := safeTerminalText(ch.Name)
 				if ch.IsDir {
 					name += "/"
 				}
@@ -270,21 +364,20 @@ func renderMillerLayout(state models.UIState, hints KeyHints) string {
 				previewB.WriteString(cellStyle.Render(name) + "\n")
 			}
 		} else {
-			info, _ := os.Stat(filepath.Join(state.Cwd, f.Name))
-			if info != nil {
-				sizeStr := formatSize(info.Size())
-				previewB.WriteString(cellStyle.Render(truncate("File: "+f.Name, previewContentWidth)) + "\n")
-				previewB.WriteString(cellStyle.Render(truncate("Size: "+sizeStr, previewContentWidth)) + "\n")
-				previewB.WriteString(cellStyle.Render(truncate("Mode: "+info.Mode().String(), previewContentWidth)) + "\n")
-			}
+			writeFileMetadata(&previewB, f, previewContentWidth)
 		}
 	}
-	previewBox := previewBorderStyle.Render(padLines(previewB.String(), boxHeight))
+	previewBox := previewBorderStyle.Render(padLines(previewB.String(), previewBoxHeight))
 
-	columns := lipgloss.JoinHorizontal(lipgloss.Top, parentBox, currentBox, previewBox)
+	columns := currentBox
+	if stackPreview {
+		columns = lipgloss.JoinVertical(lipgloss.Left, currentBox, previewBox)
+	} else if !narrow {
+		columns = lipgloss.JoinHorizontal(lipgloss.Top, parentBox, currentBox, previewBox)
+	}
 	pathStyle := lipgloss.NewStyle().Bold(true).Foreground(highlight)
-	pathBorder := lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(subtle).Height(pathRowHeight)
-	currentPath := state.Cwd
+	pathBorder := lipgloss.NewStyle().Border(configuredBorder).BorderForeground(subtle).Height(pathRowHeight)
+	currentPath := safeTerminalText(state.Cwd)
 	pathRowWidth := width - 2
 	if pathRowWidth < 1 {
 		pathRowWidth = 1
@@ -295,40 +388,38 @@ func renderMillerLayout(state models.UIState, hints KeyHints) string {
 	if branch == "" {
 		branch = "-"
 	}
-	status := fmt.Sprintf(" %s | %s ", statusContextLabel(state), statusHintForState(state, hints))
-	if state.IsGitRepo {
-		status = fmt.Sprintf(" %s | branch:%s | staged:%d | %s ", statusContextLabel(state), branch, len(state.Staged), statusHintForState(state, hints))
+	position := 0
+	if len(state.Files) > 0 {
+		position = state.Cursor + 1
+	}
+	status := fmt.Sprintf(" %s %d/%d", statusContextLabel(state), position, len(state.Files))
+	if state.IsGitRepo && branch != "-" {
+		status += " · " + branch
 	}
 
 	// Show job progress in status bar
 	activeJobs := 0
-	var activeJobStr string
-	for _, j := range state.Jobs {
-		if j.Status == models.JobStatusRunning {
+	for _, job := range state.Jobs {
+		if job.Status == models.JobStatusRunning || job.Status == models.JobStatusCanceling {
 			activeJobs++
-			// Show progress for the first active job
-			if activeJobStr == "" {
-				progress := ""
-				if j.TotalBytes > 0 && j.BytesProcessed > 0 {
-					pct := (j.BytesProcessed * 100) / j.TotalBytes
-					progress = fmt.Sprintf(" %d%%", pct)
-				} else if j.Total > 0 {
-					pct := (j.Completed * 100) / j.Total
-					progress = fmt.Sprintf(" %d%%", pct)
-				}
-				throughput := formatThroughput(j.SpeedBytesPerSec)
-				eta := formatETA(j.ETASeconds)
-				file := truncate(filepath.Base(j.CurrentFile), 28)
-				if file == "" {
-					file = "waiting"
-				}
-				activeJobStr = fmt.Sprintf("[%s %d/%d%s %s ETA %s %s] ", j.Action, j.Completed, j.Total, progress, throughput, eta, file)
-			}
 		}
 	}
-	if activeJobs > 0 && !state.MinimalChrome {
-		status += activeJobStr + "(Ctrl+j)"
+	if activeJobs > 0 {
+		// Put progress ahead of optional hints so it survives narrow layouts.
+		for _, job := range state.Jobs {
+			if job.Status == models.JobStatusRunning || job.Status == models.JobStatusCanceling {
+				status = fmt.Sprintf(" %s %d/%d", job.Action, job.Completed, job.Total)
+				if job.TotalBytes > 0 {
+					status += fmt.Sprintf(" %d%%", job.BytesProcessed*100/job.TotalBytes)
+				}
+				status += " · " + hints.JobQueue + " jobs"
+				break
+			}
+		}
+	} else {
+		status += " · " + statusHintForState(state, hints)
 	}
+	status = safeTerminalText(status)
 
 	modeStr := "Mode: NORMAL"
 	if state.ConfirmAction != "" {
@@ -336,34 +427,85 @@ func renderMillerLayout(state models.UIState, hints KeyHints) string {
 		if state.ConfirmInput != "" {
 			modeStr += " [" + state.ConfirmInput + "]"
 		}
+	} else if state.LoadingDirectory {
+		modeStr = "Loading directory…"
+	} else if state.CheckingOverwrites {
+		modeStr = "Checking overwrite targets… Esc cancels"
+	} else if state.PlanningPaste {
+		modeStr = "Planning paste… Esc cancels"
+	} else if state.PendingFileOpPlans > 0 {
+		modeStr = fmt.Sprintf("Resolving %d file operation(s)…", state.PendingFileOpPlans)
 	} else if state.Mode == models.ModeCommand {
 		modeStr = "CMD: " + state.Command
 	} else if state.Mode == models.ModeNewItem {
 		modeStr = "NEW: " + state.NewItemInput
+	} else if state.Mode == models.ModeRename {
+		modeStr = "RENAME: " + state.RenameInput
 	} else if state.Mode == models.ModeSearch {
-		modeStr = "SEARCH: " + state.Search
+		modeStr = searchMatchLabel(len(state.Files))
 	} else if state.Mode == models.ModeGitConflict {
 		modeStr = fmt.Sprintf("GIT: conflicts %d/%d", state.GitConflictCursor+1, max(1, len(state.GitConflicts)))
+	} else if state.Mode == models.ModeGitChanges {
+		modeStr = fmt.Sprintf("GIT: changes %d/%d", state.GitChangeCursor+1, max(1, len(state.GitChanges)))
 	} else if state.Mode == models.ModeFavourites {
 		modeStr = "FAV: favourites"
 	} else if state.Mode == models.ModeMounts {
 		modeStr = "MOUNTS: drives"
 	} else if state.Mode == models.ModeShellOutput {
 		modeStr = "SHELL: output"
+	} else if state.Mode == models.ModeVisual {
+		modeStr = fmt.Sprintf("VISUAL: %d selected", visualSelectionCount(state))
+	} else if msg := visibleStatusMessage(state); msg != "" && isCriticalStatusMessage(msg) {
+		modeStr = msg
+	} else if state.Mode == models.ModeNormal && len(state.Staged) > 0 {
+		action := "COPY"
+		if state.StagedAction == "move" {
+			action = "MOVE"
+		}
+		modeStr = fmt.Sprintf("%s: %d staged → %s", action, len(state.Staged), state.Cwd)
 	} else if msg := visibleStatusMessage(state); msg != "" {
 		modeStr = msg
 	}
 
 	statusWidth := width / 2
 	status = truncate(status, statusWidth)
-	modeStr = truncate(modeStr, statusWidth)
+	modeStr = truncate(safeTerminalText(modeStr), statusWidth)
 	footer := lipgloss.JoinHorizontal(lipgloss.Top,
-		lipgloss.NewStyle().Width(statusWidth).Render(status),
-		lipgloss.NewStyle().Width(statusWidth).Align(lipgloss.Right).Render(modeStr),
+		statusStyle.Width(statusWidth).Render(status),
+		modeIndicatorStyle.Width(statusWidth).Align(lipgloss.Right).Render(modeStr),
 	)
+	// Keep command and search feedback above the file panels. A bottom-row
+	// prompt can be clipped by terminals and multiplexers with a reserved last
+	// row; the status footer remains available for run/cancel hints.
+	var inputPrompt string
+	if topInputPrompt {
+		label, input := " COMMAND ", state.Command
+		if state.Mode == models.ModeSearch {
+			label, input = fmt.Sprintf(" SEARCH (%d) ", len(state.Files)), state.Search
+		}
+		badge := lipgloss.NewStyle().Bold(true).Foreground(promptBadgeForeground()).Background(highlight).Padding(0, 1).Render(label)
+		entry := lipgloss.NewStyle().Foreground(text).Render(" " + safeTerminalText(input))
+		inputPrompt = lipgloss.NewStyle().Width(width).MaxWidth(width).Render(lipgloss.JoinHorizontal(lipgloss.Top, badge, entry))
+		if completionFeedbackVisible {
+			feedback := lipgloss.NewStyle().Width(width).MaxWidth(width).Foreground(subtle).Render("  " + safeTerminalText(state.Message))
+			inputPrompt = lipgloss.JoinVertical(lipgloss.Left, inputPrompt, feedback)
+		}
+	}
 	var base string
 	if state.MinimalChrome {
-		base = columns
+		if topInputPrompt {
+			if footerVisible {
+				base = lipgloss.JoinVertical(lipgloss.Left, inputPrompt, columns, footer)
+			} else {
+				base = lipgloss.JoinVertical(lipgloss.Left, inputPrompt, columns)
+			}
+		} else if footerVisible {
+			base = lipgloss.JoinVertical(lipgloss.Left, columns, footer)
+		} else {
+			base = columns
+		}
+	} else if topInputPrompt {
+		base = lipgloss.JoinVertical(lipgloss.Left, pathRow, inputPrompt, columns, footer)
 	} else {
 		base = lipgloss.JoinVertical(lipgloss.Left, pathRow, columns, footer)
 	}
@@ -377,26 +519,28 @@ func renderMillerLayout(state models.UIState, hints KeyHints) string {
 		popup := renderGitConflictPopup(state)
 		return lipgloss.Place(state.Width, state.Height, lipgloss.Center, lipgloss.Center, popup, lipgloss.WithWhitespaceChars(" "), lipgloss.WithWhitespaceForeground(subtle))
 	}
-
-
+	if state.Mode == models.ModeGitChanges {
+		popup := renderGitChangesPopup(state)
+		return lipgloss.Place(state.Width, state.Height, lipgloss.Center, lipgloss.Center, popup, lipgloss.WithWhitespaceChars(" "), lipgloss.WithWhitespaceForeground(subtle))
+	}
 
 	if state.Mode == models.ModeFavourites {
-		popup := renderFavouritesPopup(state)
+		popup := renderFavouritesPopup(state, hints)
 		return lipgloss.Place(state.Width, state.Height, lipgloss.Center, lipgloss.Center, popup, lipgloss.WithWhitespaceChars(" "), lipgloss.WithWhitespaceForeground(subtle))
 	}
 
 	if state.Mode == models.ModeMounts {
-		popup := renderMountsPopup(state)
+		popup := renderMountsPopup(state, hints)
 		return lipgloss.Place(state.Width, state.Height, lipgloss.Center, lipgloss.Center, popup, lipgloss.WithWhitespaceChars(" "), lipgloss.WithWhitespaceForeground(subtle))
 	}
 
 	if state.Mode == models.ModeFZF {
-		popup := renderFzfPopup(state)
+		popup := renderFzfPopup(state, hints)
 		return lipgloss.Place(state.Width, state.Height, lipgloss.Center, lipgloss.Center, popup, lipgloss.WithWhitespaceChars(" "), lipgloss.WithWhitespaceForeground(subtle))
 	}
 
 	if state.Mode == models.ModeShellOutput {
-		popup := renderShellOutputPopup(state)
+		popup := renderShellOutputPopup(state, hints)
 		return lipgloss.Place(state.Width, state.Height, lipgloss.Center, lipgloss.Center, popup, lipgloss.WithWhitespaceChars(" "), lipgloss.WithWhitespaceForeground(subtle))
 	}
 
@@ -406,6 +550,112 @@ func renderMillerLayout(state models.UIState, hints KeyHints) string {
 	}
 
 	return base
+}
+
+func gitStatusTagStyle(tag string) lipgloss.Style {
+	switch tag {
+	case "M":
+		return gitModifiedStyle
+	case "U":
+		return gitUntrackedStyle.Copy().Bold(true)
+	case "A":
+		return gitAddedStyle.Copy().Bold(true)
+	case "D":
+		return gitDeletedStyle.Copy().Bold(true)
+	case "I":
+		return gitIgnoredStyle
+	case "L":
+		return gitSymlinkStyle
+	default:
+		return cellStyle
+	}
+}
+
+func visualRangeStyle() lipgloss.Style {
+	return cellStyle.Copy().Foreground(text).Background(selectionBg).Bold(true)
+}
+
+func searchMatchLabel(count int) string {
+	return "SEARCH: " + searchMatchCount(count)
+}
+
+func searchMatchCount(count int) string {
+	noun := "matches"
+	if count == 1 {
+		noun = "match"
+	}
+	return fmt.Sprintf("%d %s", count, noun)
+}
+
+func showsInputFooter(state models.UIState) bool {
+	switch state.Mode {
+	case models.ModeCommand, models.ModeSearch, models.ModeNewItem, models.ModeRename:
+		return true
+	default:
+		return false
+	}
+}
+
+func allocateMillerColumnWidths(width int, ratios models.LayoutRatios) (parent, current, preview int) {
+	if ratios.Parent <= 0 || ratios.Current <= 0 || ratios.Preview <= 0 {
+		ratios = models.LayoutRatios{Parent: 2, Current: 5, Preview: 3}
+	}
+	total := ratios.Parent + ratios.Current + ratios.Preview
+	parent = width * ratios.Parent / total
+	current = width * ratios.Current / total
+	preview = width - parent - current
+
+	const minOuterWidth = 10
+	if width >= minOuterWidth*3 {
+		parent = max(minOuterWidth, min(parent, width-minOuterWidth*2))
+		preview = max(minOuterWidth, min(preview, width-parent-minOuterWidth))
+		current = width - parent - preview
+	}
+	return parent, current, preview
+}
+
+func previewViewportHeight(state models.UIState) int {
+	return calculateMillerGeometry(state).PreviewBoxHeight
+}
+
+func writeFileMetadata(b *strings.Builder, file models.FileInfo, width int) {
+	write := func(label, value string) {
+		b.WriteString(cellStyle.Render(truncate(label+value, width)) + "\n")
+	}
+	write("File: ", safeTerminalText(file.Name))
+	write("Size: ", formatSize(file.Size))
+	if file.Mode != "" {
+		write("Mode: ", file.Mode)
+	}
+	if file.IsSymlink && file.LinkTarget != "" {
+		write("Target: ", safeTerminalText(file.LinkTarget))
+	}
+	if !file.ModTime.IsZero() {
+		write("Modified: ", file.ModTime.Local().Format("2006-01-02 15:04:05"))
+	}
+}
+
+func writeDirectoryMetadata(b *strings.Builder, directory models.FileInfo, children []models.FileInfo, width int) {
+	write := func(label, value string) {
+		b.WriteString(cellStyle.Render(truncate(label+value, width)) + "\n")
+	}
+	write("Directory: ", safeTerminalText(directory.Name))
+	if children != nil {
+		write("Items: ", fmt.Sprint(len(children)))
+	}
+	if directory.Mode != "" {
+		write("Mode: ", directory.Mode)
+	}
+	if directory.IsSymlink && directory.LinkTarget != "" {
+		write("Target: ", safeTerminalText(directory.LinkTarget))
+	}
+	if !directory.ModTime.IsZero() {
+		write("Modified: ", directory.ModTime.Local().Format("2006-01-02 15:04:05"))
+	}
+}
+
+func fileListPageSize(state models.UIState) int {
+	return calculateMillerGeometry(state).CurrentBoxHeight
 }
 
 func renderRenamePopup(state models.UIState) string {
@@ -427,12 +677,12 @@ func renderRenamePopup(state models.UIState) string {
 
 	var b strings.Builder
 	b.WriteString("\n")
-	b.WriteString("  From: " + truncate(oldName, width-10) + "\n")
-	b.WriteString("  To:   " + truncate(state.RenameInput, width-10) + "_\n\n")
+	b.WriteString("  From: " + truncate(safeTerminalText(oldName), width-10) + "\n")
+	b.WriteString("  To:   " + truncate(safeTerminalText(state.RenameInput), width-10) + "_\n\n")
 	b.WriteString("  Enter: confirm • Esc: cancel\n")
 
 	popupStyle := lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
+		Border(configuredBorder).
 		BorderForeground(highlight).
 		Width(width).
 		Padding(1, 2)
@@ -441,16 +691,27 @@ func renderRenamePopup(state models.UIState) string {
 }
 
 func renderPreviewText(text string, width int, height int) string {
+	return renderPreviewTextAt(text, width, height, 0)
+}
+
+func renderPreviewTextAt(text string, width int, height int, offset int) string {
 	if width <= 0 || height <= 0 {
 		return ""
 	}
 	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > len(lines) {
+		offset = len(lines)
+	}
+	lines = lines[offset:]
 	if len(lines) > height {
 		lines = lines[:height]
 	}
 	var b strings.Builder
 	for i, line := range lines {
-		b.WriteString(truncate(line, width))
+		b.WriteString(safeTerminalOutputTruncated(line, width))
 		if i < len(lines)-1 {
 			b.WriteString("\n")
 		}
@@ -462,13 +723,10 @@ func padLines(content string, target int) string {
 	if target <= 0 {
 		return content
 	}
-	lineCount := 0
-	if content != "" {
-		lineCount = strings.Count(content, "\n")
-		if !strings.HasSuffix(content, "\n") {
-			lineCount++
-		}
+	if content == "" {
+		return strings.Repeat("\n", max(0, target-1))
 	}
+	lineCount := lipgloss.Height(content)
 	if lineCount >= target {
 		return content
 	}
